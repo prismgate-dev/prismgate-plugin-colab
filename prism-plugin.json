@@ -1,0 +1,25 @@
+{
+  "id": "colab",
+  "version": "1.0.0",
+  "protocolVersion": 1,
+  "name": "Google Colab",
+  "family": "Google",
+  "service": "colab",
+  "summary": "用 Google Colab 的远程 CPU / T4 / A100 算力运行开源音视频与图像配方，实时查看计算单元余额与在途实例。",
+  "riskNote": "消耗计算单元",
+  "notices": [
+    "可申请的 GPU 规格不保证随时有库存，短时高频连续分配 T4/A100 可能触发 Colab 后端 HTTP 503 限流。",
+    "连接机器后会按小时扣除计算单元（CU）；CLI 配方会自动释放实例，手动 Notebook 使用完请务必在网页断开并删除运行时。",
+    "MiniMax-H3 口播等重权重 A100 配方默认保持离线状态，不会在未确认时自动申请高耗算力。"
+  ],
+  "accountDriver": "web",
+  "adapter": "colab",
+  "capabilities": [
+    "image",
+    "video",
+    "audio",
+    "speech",
+    "music"
+  ],
+  "entry": "index.mjs"
+}

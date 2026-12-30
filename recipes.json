@@ -1,0 +1,107 @@
+﻿[
+  {
+    "id": "voice-clone",
+    "title": "声音克隆 · F5-TTS",
+    "input": "参考音频与文本",
+    "timeoutSeconds": 300,
+    "category": "speech",
+    "computeTier": "T4"
+  },
+  {
+    "id": "whisper-srt",
+    "title": "Whisper 字幕",
+    "input": "音频",
+    "timeoutSeconds": 300,
+    "category": "audio",
+    "computeTier": "CPU"
+  },
+  {
+    "id": "foley",
+    "title": "视频拟音 · MMAudio",
+    "input": "视频",
+    "timeoutSeconds": 420,
+    "category": "audio",
+    "computeTier": "T4"
+  },
+  {
+    "id": "stem-split",
+    "title": "人声与伴奏分离",
+    "input": "音频",
+    "timeoutSeconds": 360,
+    "category": "audio",
+    "computeTier": "CPU"
+  },
+  {
+    "id": "kokoro-tts",
+    "title": "Kokoro 语音合成",
+    "input": "文本",
+    "timeoutSeconds": 180,
+    "category": "speech",
+    "computeTier": "CPU"
+  },
+  {
+    "id": "music-acestep",
+    "title": "ACE-Step 音乐",
+    "input": "风格描述与歌词",
+    "timeoutSeconds": 420,
+    "category": "music",
+    "computeTier": "T4"
+  },
+  {
+    "id": "rmbg",
+    "title": "透明背景抠图",
+    "input": "图片",
+    "timeoutSeconds": 240,
+    "category": "image",
+    "computeTier": "T4"
+  },
+  {
+    "id": "video-to-gif",
+    "title": "视频转 GIF",
+    "input": "视频",
+    "timeoutSeconds": 180,
+    "category": "image",
+    "computeTier": "CPU"
+  },
+  {
+    "id": "sdxl-lightning",
+    "title": "SDXL Lightning 生图",
+    "input": "提示词",
+    "timeoutSeconds": 300,
+    "category": "image",
+    "computeTier": "T4"
+  },
+  {
+    "id": "upscale-rife",
+    "title": "视频超分与补帧",
+    "input": "视频",
+    "timeoutSeconds": 600,
+    "category": "video",
+    "computeTier": "T4"
+  },
+  {
+    "id": "ltx-video",
+    "title": "LTX 视频草稿",
+    "input": "提示词",
+    "timeoutSeconds": 420,
+    "category": "video",
+    "computeTier": "T4"
+  },
+  {
+    "id": "talking-sonic",
+    "title": "Sonic 口播与超分",
+    "input": "人像与音频",
+    "timeoutSeconds": 600,
+    "category": "video",
+    "computeTier": "T4"
+  },
+  {
+    "id": "talking-minimax-h3",
+    "title": "MiniMax-H3 精品口播",
+    "input": "人像与音频",
+    "timeoutSeconds": 900,
+    "category": "video",
+    "computeTier": "A100",
+    "notebookUrl": "https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb"
+  }
+]
