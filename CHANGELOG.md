@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.0.3] - 2026-12-31
+
+### 修复
+- 在 `prism-plugin.json` 中声明 `permissions.browser: true` 并在 `permissions.network` 补充 `"accounts.google.com"`，修复 `web-bridge` 返回 `403` 导致的 Colab 登录账号邮箱、昵称与 Pro / Pro+ 订阅等级丢失问题。
+
+### 新增与优化
+- 在 `recipes.json` 中为全部 13 个配方补充按模型真实类型定制的 `samplePrompt` 与 `testMediaHint` 通用字段。
+- 在 `runner.mjs` 中新增零依赖纯 Node 示例测试素材构造（16kHz 单声道/双音 PCM WAV 音频与 256×256 几何主体/人像 PNG 图片）：收到 `testMode: true` 或缺少所需媒体输入时自动补齐轻量合法示例载荷，按配方类型正确传递 `prompt` / `input` 及音频、图片、视频字段，同时保留未登录中文引导提示、`cli-leases` 清理与超时自动释放租约逻辑。
+
 ## [1.0.2] - 2026-12-31
 
 ### 新增

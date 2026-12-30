@@ -1,6 +1,6 @@
 {
   "id": "colab",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "protocolVersion": 1,
   "name": "Google Colab",
   "family": "Google",
@@ -16,12 +16,13 @@
     "network": [
       "colab.research.google.com",
       "colab.clients6.google.com",
+      "accounts.google.com",
       "*.googleapis.com"
     ],
     "cli": [
       "colab"
     ],
-    "browser": false,
+    "browser": true,
     "filesystem": "plugin-data"
   },
   "prerequisites": [
