@@ -10,6 +10,7 @@
   "files": [
     "prism-plugin.json",
     "README.md",
+    "icon.svg",
     "index.mjs",
     "runner.mjs",
     "recipes.json"
