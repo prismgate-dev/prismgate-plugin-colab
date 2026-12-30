@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 
 /**
  * Google Colab 隔离 CLI 执行器（插件私有模块，宿主零耦合、零硬编码）。
@@ -10,7 +10,57 @@ import { spawn } from 'node:child_process';
  * 1. 插件隔离存储 runtime-config（用户显式填写的 cliPath / defaultConfigPath）
  * 2. 环境变量 COLAB_CLI_PATH / COLAB_CONFIG_PATH
  * 3. 相对仓库 .venv 中的 colab 可执行文件
+ * 4. Windows 常见 Python 用户目录 Scripts/colab.exe 与系统 PATH（where colab / which colab）
  */
+function findWindowsPythonColabCandidates() {
+  if (process.platform !== 'win32') return [];
+  const home = os.homedir();
+  const roots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Python') : '',
+    path.join(home, 'AppData', 'Local', 'Programs', 'Python'),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'Python') : '',
+    path.join(home, 'AppData', 'Roaming', 'Python'),
+  ].filter(Boolean);
+
+  const seenRoots = new Set();
+  const found = [];
+  for (const root of roots) {
+    const normRoot = path.resolve(root).toLowerCase();
+    if (seenRoots.has(normRoot)) continue;
+    seenRoots.add(normRoot);
+    try {
+      if (!fs.existsSync(root)) continue;
+      const entries = fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && /^Python/i.test(d.name))
+        .map((d) => d.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const name of entries) {
+        found.push(path.join(root, name, 'Scripts', 'colab.exe'));
+      }
+    } catch {}
+  }
+  return found;
+}
+
+function findColabOnPath() {
+  try {
+    const cmd = process.platform === 'win32' ? 'where' : 'which';
+    const out = execFileSync(cmd, ['colab'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 export function resolveColabCli(ctx) {
   const cfg = ctx?.store?.read?.('runtime-config') || {};
   const pluginDir = ctx?.pluginDir || '';
@@ -19,6 +69,8 @@ export function resolveColabCli(ctx) {
     process.env.COLAB_CLI_PATH,
     pluginDir ? path.resolve(pluginDir, '../../.venv/Scripts/colab.exe') : '',
     pluginDir ? path.resolve(pluginDir, '../../.venv/bin/colab') : '',
+    ...findWindowsPythonColabCandidates(),
+    ...findColabOnPath(),
   ].filter((v) => typeof v === 'string' && v.trim());
 
   for (const c of candidates) {
@@ -276,8 +328,17 @@ async function withAccountLock(key, fn) {
 
 export async function executeColabRecipe(ctx, { accountId, model, body }) {
   const cliBin = resolveColabCli(ctx);
+  if (!cliBin) {
+    return {
+      status: 501,
+      body: {
+        code: 'CLI_NOT_FOUND',
+        error:
+          '未检测到本机 Google Colab CLI（colab）。请先在插件详情页一键安装，或在终端运行 pip install google-colab-cli 后重试。',
+      },
+    };
+  }
   const configPath = resolveAccountConfigPath(ctx, accountId);
-  if (!cliBin || !configPath) return null;
 
   const scriptSource = buildRecipeScript(model.id, body);
   if (!scriptSource) {
@@ -290,11 +351,11 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
     };
   }
 
-  return withAccountLock(accountId || configPath, async () => {
+  return withAccountLock(accountId || configPath || 'default-cli', async () => {
     const leaseId = 'pg-' + Date.now().toString(36);
     const leases = ctx?.store?.read?.('cli-leases') || {};
     leases[leaseId] = {
-      accountId: accountId || 'bound',
+      accountId: accountId || (configPath ? 'bound' : 'default-cli'),
       modelId: model.id,
       accelerator: model.computeTier,
       createdAt: Date.now(),
@@ -305,25 +366,40 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
     fs.writeFileSync(tmpFile, scriptSource, 'utf8');
     try {
       const timeoutSec = Math.max(60, Math.min(260, Number(model.timeoutSeconds || 180)));
-      const args = ['--config', configPath, 'run', '--timeout', String(timeoutSec), tmpFile];
-      if (model.computeTier && model.computeTier !== 'CPU') {
-        args.splice(3, 0, '--gpu', model.computeTier);
-      }
+      const configArgs = configPath ? ['--config', configPath] : [];
+      const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
+      const args = [...configArgs, 'run', ...gpuArgs, '--timeout', String(timeoutSec), tmpFile];
       const timeoutMs = (timeoutSec + 20) * 1000;
       let res;
       try {
         res = await runColabCommand(cliBin, args, timeoutMs);
       } catch (err) {
         // 若 colab run 超时被强杀，额外尝试清理本次临时会话，防止远端 GPU/CPU 实例残留扣费。
-        await runColabCommand(cliBin, ['--config', configPath, 'stop', '--all'], 20000).catch(() => null);
+        await runColabCommand(cliBin, [...configArgs, 'stop', '--all'], 20000).catch(() => null);
         return { status: 504, body: { code: 'COLAB_EXEC_TIMEOUT', error: err?.message || 'Colab CLI 执行超时（已尝试释放远端会话）' } };
       }
       if (res.code !== 0) {
+        const detail = (res.stderr || res.stdout || '').slice(-400);
+        const looksLikeAuthError =
+          /auth|login|logged in|not authenticated|credential|token|unauthoriz|oauth|401|no such file.*config|missing.*config/i.test(
+            detail,
+          );
+        if (looksLikeAuthError || !configPath) {
+          return {
+            status: looksLikeAuthError ? 401 : 502,
+            body: {
+              code: looksLikeAuthError ? 'CLI_AUTH_REQUIRED' : 'COLAB_EXEC_FAILED',
+              error: looksLikeAuthError
+                ? `本机 Google Colab CLI 尚未完成登录授权或配置文件无效。请在终端运行 colab auth login 完成授权，或在本插件账号页绑定独立 CLI 配置文件后重试。${detail ? `\n详情：${detail}` : ''}`
+                : `Colab CLI 执行失败（退出码 ${res.code}，当前使用默认 CLI 配置，若尚未登录请先在终端运行 colab auth login）：${detail}`,
+            },
+          };
+        }
         return {
           status: 502,
           body: {
             code: 'COLAB_EXEC_FAILED',
-            error: `Colab CLI 执行失败（退出码 ${res.code}）：${(res.stderr || res.stdout || '').slice(-400)}`,
+            error: `Colab CLI 执行失败（退出码 ${res.code}）：${detail}`,
           },
         };
       }

@@ -121,20 +121,31 @@ export default ({ webProvider }) => {
   return {
     ...base,
     async models(ctx) {
-      const accounts = (await this.accounts(ctx, 'accounts')).filter((a) => a.enabled && a.profileId);
-      const accountId = accounts.length === 1 ? accounts[0].id : undefined;
+      const allAccounts = await this.accounts(ctx, 'accounts');
+      const enabledAccounts = allAccounts.filter((a) => a.enabled !== false);
+      const webAccounts = enabledAccounts.filter((a) => a.profileId);
+      const accountId =
+        webAccounts.length === 1
+          ? webAccounts[0].id
+          : enabledAccounts.length === 1
+            ? enabledAccounts[0].id
+            : undefined;
       const cliBin = resolveColabCli(ctx);
-      const boundAcc = accounts.find((a) => Boolean(resolveAccountConfigPath(ctx, a.id)));
+      const boundAcc = enabledAccounts.find((a) => Boolean(resolveAccountConfigPath(ctx, a.id)));
+      const defaultConfigPath = resolveAccountConfigPath(ctx);
       const cliAccountId = boundAcc?.id;
+      const hasEnabledOrBound = Boolean(enabledAccounts.length > 0 || cliAccountId || defaultConfigPath);
       return COLAB_MODELS.map((model) => {
-        const canRunCli = Boolean(cliBin && cliAccountId && !model.notebookUrl);
+        const canRunCli = Boolean(cliBin && !model.notebookUrl && hasEnabledOrBound);
+        const activeAccountId = cliAccountId || enabledAccounts[0]?.id;
         return {
           ...model,
           offline: !canRunCli,
-          ...(canRunCli ? { accountId: cliAccountId, accountIds: [cliAccountId] } : {}),
+          ...(canRunCli && activeAccountId ? { accountId: activeAccountId, accountIds: [activeAccountId] } : {}),
           computePlan: {
-            ...planCompute(model.id, { accountId: cliAccountId || accountId, cliAccountId }),
+            ...planCompute(model.id, { accountId: activeAccountId || accountId, cliAccountId }),
             cliBinaryFound: Boolean(cliBin),
+            cliConfigBound: Boolean(cliAccountId || defaultConfigPath),
           },
         };
       });

@@ -1,6 +1,6 @@
 {
   "name": "prismgate-plugin-colab",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "MIT",
   "private": true,
   "prismGate": {
@@ -10,6 +10,7 @@
   "files": [
     "prism-plugin.json",
     "README.md",
+    "CHANGELOG.md",
     "icon.svg",
     "index.mjs",
     "runner.mjs",
