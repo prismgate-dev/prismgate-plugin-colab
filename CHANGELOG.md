@@ -5,6 +5,7 @@
 ### 调整
 - 暂时下线 `talking-minimax-h3`（MiniMax-H3 精品口播 A100 配方），避免在 `google-colab-cli` 尚未支持直申 A100 机器前通过网关对外暴露该模型；待上游 CLI 支持 A100 申请后再行开放。
 - 精简插件摘要、说明文档与注意事项，聚焦当前可用的 12 个 CPU / T4 CLI 配方。
+- 正式收纳为 PrismGate 官方插件（`@prismgate/plugin-colab`）。
 
 ## [1.0.3] - 2026-12-31
 

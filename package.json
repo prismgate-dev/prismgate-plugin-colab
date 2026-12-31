@@ -1,5 +1,5 @@
 {
-  "name": "prismgate-plugin-colab",
+  "name": "@prismgate/plugin-colab",
   "version": "1.0.4",
   "license": "MIT",
   "private": true,
