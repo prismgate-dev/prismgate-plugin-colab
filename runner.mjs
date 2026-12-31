@@ -720,6 +720,17 @@ function cliPython(cliBin) {
   return candidates.find((file) => fs.existsSync(file)) || (process.platform === 'win32' ? 'python' : 'python3');
 }
 
+export function classifyCliFailure(detail) {
+  if (/captcha|auth(?:entication)? challenge|security challenge|security checkpoint|verification required|verify (?:your|it)|risk[_ -]?control|身份验证|风控/i.test(detail)) {
+    return 'verification';
+  }
+  if (/\b401\b|unauthenticated|unauthorized|not (?:logged in|authenticated)|invalid_grant|(?:expired|invalid|revoked) (?:credentials?|token)|(?:token|credentials?).*(?:expired|revoked)|colab auth login|login required/i.test(detail)) {
+    return 'expired';
+  }
+  if (/\b403\b/.test(detail) && !/quota|capacity|resource_exhausted|配额/i.test(detail)) return 'verification';
+  return null;
+}
+
 function a100Failure(model, detail, status = 502) {
   const reason = /503|quota|usage limit|capacity|配额/i.test(detail)
     ? 'A100 暂无可用算力或配额不足'
@@ -836,22 +847,19 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
       }
       if (res.code !== 0) {
         const detail = (res.stderr || res.stdout || '').slice(-400);
-        const looksLikeAuthError =
-          /auth|login|logged in|not authenticated|credential|token|unauthoriz|oauth|401|no such file.*config|missing.*config/i.test(
-            detail,
-          );
-        if (isA100 && !looksLikeAuthError) return a100Failure(model, detail);
-        if (looksLikeAuthError || !configPath) {
+        const failure = classifyCliFailure(detail);
+        if (failure) {
+          const expired = failure === 'expired';
           return {
-            status: looksLikeAuthError ? 401 : 502,
+            status: expired ? 401 : 403,
+            markSessionFailure: failure,
             body: {
-              code: looksLikeAuthError ? 'CLI_AUTH_REQUIRED' : 'COLAB_EXEC_FAILED',
-              error: looksLikeAuthError
-                ? `本机 Google Colab CLI 尚未完成登录授权或配置文件无效。请在终端运行 colab auth login 完成授权，或在本插件账号页绑定独立 CLI 配置文件后重试。${detail ? `\n详情：${detail}` : ''}`
-                : `Colab CLI 执行失败（退出码 ${res.code}，当前使用默认 CLI 配置，若尚未登录请先在终端运行 colab auth login）：${detail}`,
+              code: expired ? 'CLI_AUTH_REQUIRED' : 'CLI_VERIFICATION_REQUIRED',
+              error: expired ? '请运行 colab auth login 重新授权或绑定有效的 CLI 配置。' : '请打开 Colab 网页完成账号验证。',
             },
           };
         }
+        if (isA100) return a100Failure(model, detail);
         return {
           status: 502,
           body: {

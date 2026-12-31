@@ -1,3 +1,5 @@
+import { sessionProvider, checkResponse, failSession } from './session.mjs';
+
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -65,8 +67,39 @@ function currentSubscription() {
   return subscription[4] === 1 ? 'Colab Pro' : subscription[4] === 2 ? 'Colab Pro+' : null;
 }
 
+// 显式清单（包括空数组）优先。缺少清单时只用已知套餐做预检，不代表有库存。
+function recipeForAccount(model, info) {
+  const gpu = model.computeTier;
+  if (gpu === 'CPU') return { ...model };
+  const { eligibleGpus, tier } = info || {};
+  let reason;
+  if (Array.isArray(eligibleGpus)) {
+    if (!eligibleGpus.includes(gpu)) reason = '当前账号的 GPU 清单不包含 ' + gpu;
+  } else if (!/^(?:Colab )?(?:Free|Pro\+?)$/i.test(tier || '')) {
+    reason = '尚未确认 ' + gpu + ' 资格，请刷新账号权益';
+  } else if (gpu === 'A100' && /free$/i.test(tier)) {
+    reason = '当前免费档位未确认 A100 资格，请刷新账号权益';
+  }
+  return reason ? { ...model, offline: true, unavailableReason: reason } : { ...model };
+}
+
+async function readBalance(ctx, profileId) {
+  const response = await ctx.webFetch(profileId, 'https://colab.research.google.com/tun/m/ccu-info?authuser=0', {
+    headers: { Accept: 'application/json' },
+    redirect: 'manual',
+  });
+  checkResponse(response);
+  if (!response.ok) return null;
+  const text = response.text().replace(/^\)\]\}'\s*/, '');
+  if (/<title[^>]*>\s*(?:Sign in|登录)/i.test(text)) failSession('expired', '请重新登录 Colab');
+  if (/<title[^>]*>\s*(?:Verify|Security check|身份验证)/i.test(text)) failSession('verification', '请完成 Colab 验证');
+  const balance = JSON.parse(text);
+  if (balance?.error) checkResponse({ status: balance.error.code });
+  return balance;
+}
+
 export default ({ webProvider }) => {
-  const base = webProvider({
+  const base = sessionProvider(webProvider, {
     id: 'colab',
     webUrl: 'https://colab.research.google.com/',
     googleIdentity: true,
@@ -79,12 +112,10 @@ export default ({ webProvider }) => {
             }),
           )
           .catch(() => null),
-        ctx
-          .webFetch(profileId, 'https://colab.research.google.com/tun/m/ccu-info?authuser=0', {
-            headers: { Accept: 'application/json' },
-          })
-          .then((res) => (res.ok ? JSON.parse(res.text().replace(/^\)\]\}'\s*/, '')) : null))
-          .catch(() => null),
+        readBalance(ctx, profileId).catch(error => {
+          if (error.markSessionFailure) throw error;
+          return null;
+        }),
       ]);
       return {
         tier,
@@ -93,6 +124,16 @@ export default ({ webProvider }) => {
         runtimeCount: balance?.assignmentsCount,
         eligibleGpus: balance?.eligibleGpus,
       };
+    },
+    async discoverModels(_ctx, account) {
+      return COLAB_MODELS.map(model => recipeForAccount(model, account.accountInfo));
+    },
+    async execute(ctx, { account, model, body }) {
+      return executeColabRecipe(ctx, {
+        accountId: account.id,
+        model: COLAB_MODELS.find(recipe => recipe.id === model),
+        body: body || {},
+      });
     },
     cookieDomains: ['.google.com', 'colab.research.google.com'],
     requiredCookies: [['__Secure-1PSID'], ['SAPISID']],
@@ -107,46 +148,56 @@ export default ({ webProvider }) => {
 
   return {
     ...base,
-    async models(ctx) {
-      const allAccounts = await this.accounts(ctx, 'accounts');
-      const enabledAccounts = allAccounts.filter((a) => a.enabled !== false);
-      const webAccounts = enabledAccounts.filter((a) => a.profileId);
-      const accountId =
-        webAccounts.length === 1
-          ? webAccounts[0].id
-          : enabledAccounts.length === 1
-            ? enabledAccounts[0].id
-            : undefined;
-      const cliBin = resolveColabCli(ctx);
-      const boundAcc = enabledAccounts.find((a) => Boolean(resolveAccountConfigPath(ctx, a.id)));
-      const defaultConfigPath = resolveAccountConfigPath(ctx);
-      const cliAccountId = boundAcc?.id;
-      const hasEnabledOrBound = Boolean(enabledAccounts.length > 0 || cliAccountId || defaultConfigPath);
-      return COLAB_MODELS.map((model) => {
-        const canRunCli = Boolean(cliBin && hasEnabledOrBound);
-        const activeAccountId = cliAccountId || enabledAccounts[0]?.id;
+    async models(ctx, args = {}) {
+      // 只重算本地权益，避免复用刷新权益前的目录，不申请运行时。
+      const accounts = await base.accounts(ctx, 'accounts');
+      const rows = await base.models(ctx, { ...args, force: true });
+      const cli = Boolean(resolveColabCli(ctx));
+      const standalone = !accounts.length && !args.accountId && !ctx.store.read('stopped') &&
+        Boolean(resolveAccountConfigPath(ctx));
+      return COLAB_MODELS.map(model => {
+        const row = rows.find(item => item.id === model.id);
+        const accountId = row?.accountIds?.find(id => resolveAccountConfigPath(ctx, id)) || row?.accountId;
+        const planAccount = accountId || row?.accountOptions?.[0]?.accountId;
+        const bound = standalone || Boolean(planAccount && resolveAccountConfigPath(ctx, planAccount));
+        const offline = !cli || (!accountId && !standalone);
+        const reason = row?.unavailableMessage || (!cli ? '未安装 Google Colab CLI' : '暂无可用的 Colab 账号');
         return {
-          ...model,
-          offline: !canRunCli,
-          ...(canRunCli && activeAccountId ? { accountId: activeAccountId, accountIds: [activeAccountId] } : {}),
+          ...(row || model),
+          offline,
+          accountId: offline ? undefined : accountId,
+          accountIds: offline ? [] : row?.accountIds || [],
+          ...(offline && { eligibleAccountCount: 0, unavailableReason: reason, unavailableMessage: reason }),
           computePlan: {
-            ...planCompute(model.id, { accountId: activeAccountId || accountId, cliAccountId }),
-            cliBinaryFound: Boolean(cliBin),
-            cliConfigBound: Boolean(cliAccountId || defaultConfigPath),
+            ...planCompute(model.id, {
+              accountId: planAccount,
+              cliAccountId: bound ? planAccount : undefined,
+              eligible: Boolean(accountId || standalone),
+            }),
+            cliBinaryFound: cli,
+            cliConfigBound: bound,
           },
         };
       });
     },
     async execute(ctx, req = {}) {
       const modelId = req.model || req.body?.model;
-      const model = COLAB_MODELS.find((m) => m.id === modelId);
+      const model = COLAB_MODELS.find(m => m.id === modelId);
       if (!model) return offlineResponse(modelId);
-      const result = await executeColabRecipe(ctx, {
-        accountId: req.accountId,
-        model,
-        body: req.body || {},
-      });
-      return result || offlineResponse(modelId);
+      const accounts = await base.accounts(ctx, 'accounts');
+      if (!accounts.length && !req.accountId && !ctx.store.read('stopped')) {
+        return executeColabRecipe(ctx, { model, body: req.body || {} });
+      }
+      const rows = await this.models(ctx, { accountId: req.accountId });
+      const candidate = rows.find(row => row.id === modelId);
+      if (!candidate?.accountId) {
+        if (!candidate?.computePlan.cliBinaryFound) return offlineResponse(modelId);
+        return { status: 403, body: {
+          code: 'ACCOUNT_MODEL_UNAUTHORIZED', error: candidate?.unavailableMessage || '当前账号无权运行该配方',
+          ...(model.notebookUrl && { notebookUrl: model.notebookUrl, alternative: 'talking-sonic' }),
+        } };
+      }
+      return base.execute(ctx, { ...req, accountId: candidate.accountId, model: modelId });
     },
   };
 };
