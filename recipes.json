@@ -118,16 +118,5 @@
     "computeTier": "T4",
     "samplePrompt": "你好，这是 Sonic 口播模型试运行测试（自动构造人像与示例音频）",
     "testMediaHint": "portrait+audio"
-  },
-  {
-    "id": "talking-minimax-h3",
-    "title": "MiniMax-H3 精品口播",
-    "input": "人像与音频",
-    "timeoutSeconds": 900,
-    "category": "video",
-    "computeTier": "A100",
-    "samplePrompt": "你好，这是 MiniMax-H3 A100 口播配方（请通过 Notebook 手动准备 A100 运行时）",
-    "testMediaHint": "portrait+audio",
-    "notebookUrl": "https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb"
   }
 ]

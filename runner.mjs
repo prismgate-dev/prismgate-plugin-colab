@@ -294,7 +294,7 @@ function getTestMediaHint(model = {}) {
     return model.testMediaHint.trim();
   }
   const id = model?.id || '';
-  if (id === 'talking-sonic' || id === 'talking-minimax-h3') return 'portrait+audio';
+  if (id === 'talking-sonic') return 'portrait+audio';
   if (id === 'whisper-srt' || id === 'stem-split' || id === 'voice-clone') return 'audio';
   if (id === 'rmbg') return 'image';
   if (id === 'foley' || id === 'video-to-gif' || id === 'upscale-rife') return 'video';

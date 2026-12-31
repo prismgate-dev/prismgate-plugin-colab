@@ -5,14 +5,11 @@ import { resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from '.
 
 /**
  * Google Colab 独立 Node 插件（声明式配方清单 + 零硬编码隔离 CLI 执行器）。
- * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json 配方、
- * A100 Notebook 一键网页打开与本地定位、按账号独立配置绑定与自动租约释放。
+ * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json CPU/T4 配方、
+ * 按账号独立配置绑定与自动租约释放。
  */
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const COLAB_MODELS = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'recipes.json'), 'utf8'));
-const MINIMAX_H3_COLAB_URL =
-  COLAB_MODELS.find((m) => m.id === 'talking-minimax-h3')?.notebookUrl ||
-  'https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb';
 
 // 纯预检，绝不在浏览模型、报价或刷新账号时申请机器。
 export function planCompute(modelId, state = {}) {
@@ -36,19 +33,7 @@ export function planCompute(modelId, state = {}) {
   return { ...plan, action: 'confirm_allocation', release: true };
 }
 
-const guides = () => [
-  {
-    id: 'colab-a100-notebook',
-    title: 'MiniMax-H3 口播 · 如何准备 A100',
-    description:
-      '选择账号打开操作手册，在 Colab 中选择 A100。运行第 1 格检查显存，第 2 格安装模型，第 3 格生成口播。若链接打不开，可定位本地文件并在 Colab 选择「文件 → 上传笔记本」。',
-    url: MINIMAX_H3_COLAB_URL,
-    profileScoped: true,
-    urlLabel: '在 Colab 打开操作手册',
-    localFile: 'notebooks/MiniMax_H3_A100.ipynb',
-    localLabel: '查看本地笔记本',
-  },
-];
+const guides = () => [];
 
 function offlineResponse(modelId) {
   const model = COLAB_MODELS.find((m) => m.id === modelId);
