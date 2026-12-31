@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { spawn, execFileSync } from 'node:child_process';
 
@@ -312,7 +313,7 @@ export function prepareTestPayload(model = {}, body = {}, tempDir = '') {
   const prompt = extractPromptText(nextBody);
   const fallbackPrompt = hasText(model?.samplePrompt) ? model.samplePrompt.trim() : '';
 
-  const hasAudioInput = hasText(nextBody.audio) || hasText(nextBody.audioPath) || hasText(nextBody.file) || hasText(nextBody.filePath);
+  const hasAudioInput = hasText(nextBody.reference_audio) || hasText(nextBody.audio) || hasText(nextBody.audioPath) || hasText(nextBody.file) || hasText(nextBody.filePath);
   const hasImageInput =
     hasText(nextBody.image) ||
     hasText(nextBody.imagePath) ||
@@ -377,6 +378,104 @@ export function prepareTestPayload(model = {}, body = {}, tempDir = '') {
   return { body: nextBody, generatedFiles, testMode: Boolean(nextBody.testMode), hint };
 }
 
+function buildTalkingMiniMaxH3Script(imageB64, audioB64, prompt, frameRate) {
+  const fps = Math.max(16, Math.min(30, Math.trunc(Number(frameRate) || 24)));
+  return `
+import base64, glob, json, os, subprocess, sys, time, uuid, urllib.request
+
+_CACHE_ROOT = "/content/drive/MyDrive/.gm_cache" if os.path.isdir("/content/drive/MyDrive") else "/content/.gm_cache"
+comfy_dir = os.path.join(_CACHE_ROOT, "ComfyUI")
+if not os.path.isdir(comfy_dir):
+    raise RuntimeError("当前 A100 环境尚未部署 ComfyUI + MiniMax-H3，请先在 Colab 网页端运行 notebooks/MiniMax_H3_A100.ipynb 初始化环境。")
+
+input_dir = os.path.join(comfy_dir, "input")
+output_dir = os.path.join(comfy_dir, "output")
+os.makedirs(input_dir, exist_ok=True)
+prefix = "pg_h3_" + uuid.uuid4().hex
+img_name = prefix + ".png"
+aud_name = prefix + ".wav"
+with open(os.path.join(input_dir, img_name), "wb") as f:
+    f.write(base64.b64decode(${JSON.stringify(imageB64)}))
+subprocess.run(["ffmpeg", "-y", "-i", "pipe:0", "-ar", "16000", "-ac", "1", os.path.join(input_dir, aud_name)],
+               input=base64.b64decode(${JSON.stringify(audioB64)}), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def api_get(path):
+    with urllib.request.urlopen("http://127.0.0.1:8188" + path, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def api_post(path, body):
+    req = urllib.request.Request("http://127.0.0.1:8188" + path, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read().decode("utf-8", errors="ignore")
+        return json.loads(raw) if raw.strip() else {}
+
+# 1. 确保本机 ComfyUI 服务存活
+try:
+    api_get("/system_stats")
+except Exception:
+    subprocess.Popen([sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", "8188", "--normalvram"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(45):
+        time.sleep(2)
+        try:
+            api_get("/system_stats")
+            break
+        except Exception:
+            pass
+    else:
+        raise RuntimeError("ComfyUI 启动超时")
+
+# 2. 提交前先清显存（防 A100 40GB 多段连跑擦边 OOM）
+api_post("/free", {"unload_models": True, "free_memory": True})
+time.sleep(3)
+
+# 3. 动态探测 ComfyUI v3 AUTOGROW 端口名
+info = api_get("/object_info/MiniMaxH3ReferenceToVideo")
+if "MiniMaxH3ReferenceToVideo" not in info:
+    raise RuntimeError("ComfyUI 缺少 MiniMaxH3ReferenceToVideo 节点，请检查 int8_convrot 部署")
+node_inputs = (info.get("MiniMaxH3ReferenceToVideo") or {}).get("input", {})
+opt = node_inputs.get("optional", {})
+img_port = "ref_images.image0" if isinstance(opt.get("ref_images"), list) and opt["ref_images"] and opt["ref_images"][0] == "AUTOGROW" else "ref_images"
+aud_port = "ref_audios.audio0" if isinstance(opt.get("ref_audios"), list) and opt["ref_audios"] and opt["ref_audios"][0] == "AUTOGROW" else "ref_audios"
+
+
+workflow = {
+    "1": {"class_type": "LoadImage", "inputs": {"image": img_name}},
+    "2": {"class_type": "LoadAudio", "inputs": {"audio": aud_name}},
+    "3": {
+        "class_type": "MiniMaxH3ReferenceToVideo",
+        "inputs": {
+            "prompt": ${JSON.stringify(prompt)},
+            img_port: ["1", 0],
+            aud_port: ["2", 0],
+            "fps": ${fps},
+            "filename_prefix": prefix,
+        },
+    },
+}
+res = api_post("/prompt", {"prompt": workflow})
+pid = res.get("prompt_id")
+if not pid:
+    raise RuntimeError(f"ComfyUI 提交 MiniMax-H3 失败: {res}")
+
+for _ in range(240):
+    time.sleep(3)
+    hist = api_get(f"/history/{pid}")
+    if pid in hist:
+        if hist[pid].get("status", {}).get("status_str") == "error":
+            raise RuntimeError("MiniMax-H3 推理失败，请检查 ComfyUI 日志、量化权重和显存")
+        break
+else:
+    raise TimeoutError("等待 MiniMax-H3 成片超时")
+
+cands = sorted(glob.glob(os.path.join(output_dir, f"{prefix}*.mp4")), key=os.path.getmtime, reverse=True)
+if not cands:
+    raise RuntimeError("MiniMax-H3 执行结束但未在 ComfyUI/output 找到成片 MP4")
+with open(cands[0], "rb") as f:
+    out_b64 = base64.b64encode(f.read()).decode("ascii")
+print("__PG_COLAB_RESULT__" + json.dumps({"video_b64": out_b64, "engine": "minimax-h3", "fps": ${fps}, "mime": "video/mp4"}))
+`.trim();
+}
+
 /**
  * 为全部 12 个可执行配方生成远端无状态 Python 脚本，通过 stdout 标记块返回产物，
  * 配合 `colab --config <state> run <script>` 在临时 VM 执行后自动释放算力，避免残留实例。
@@ -390,6 +489,9 @@ export function buildRecipeScript(modelId, body = {}, model = null) {
   const testMode = Boolean(body?.testMode);
 
   switch (modelId) {
+    case 'talking-minimax-h3':
+      return buildTalkingMiniMaxH3Script(imageB64, stripDataUrl(body.reference_audio || audioB64), prompt, body.fps);
+
     case 'kokoro-tts': {
       const voice = String(body?.voice || 'af_heart').replace(/[^a-zA-Z0-9_-]/g, '') || 'af_heart';
       return `
@@ -571,6 +673,69 @@ with tempfile.TemporaryDirectory() as td:
   }
 }
 
+// google-colab-cli 0.8.1 用 [?] 标记仅存在于网页端的会话，exec 只能识别本地名称。
+function findA100(output) {
+  let webSession;
+  for (const line of output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)) {
+    const row = /^\s*\[([^\]]+)\]\s+(\S+)\s*\|\s*Hardware:\s*A100\b/i.exec(line);
+    if (row) {
+      if (row[1] !== '?') return { name: row[1] };
+      webSession ??= { endpoint: row[2] };
+    } else if (/^\s*[\w.-]+\s+.*\bA100\b/i.test(line)) {
+      return { name: line.trim().split(/\s+/)[0] };
+    }
+  }
+  return webSession;
+}
+
+// 使用 CLI 自带客户端重新核对当前账号的 endpoint，代理凭据只在 Python 进程内使用。
+const webSessionScript = `
+import sys
+from pathlib import Path
+from colab_cli.common import state
+from colab_cli.runtime import ColabRuntime
+from colab_cli.commands.execution import _make_script_output_hook, _exit_code_from_outputs
+
+config, endpoint, script, timeout = sys.argv[1:]
+state.config_path = config or None
+assignment = next((a for a in state.client.list_assignments()
+                   if a.endpoint == endpoint and a.accelerator.value == "A100"), None)
+if not assignment:
+    raise RuntimeError("网页 A100 会话已断开，请重新连接")
+proxy = assignment.runtime_proxy_info
+runtime = ColabRuntime(proxy.url, proxy.token)
+try:
+    outputs = runtime.execute_code(Path(script).read_text(encoding="utf-8"),
+                                   output_hook=_make_script_output_hook(), timeout=float(timeout))
+    sys.exit(_exit_code_from_outputs(outputs))
+finally:
+    runtime.stop(shutdown_kernel=False)
+`;
+
+function cliPython(cliBin) {
+  const dir = path.dirname(fs.realpathSync(cliBin));
+  const candidates = process.platform === 'win32'
+    ? [path.join(dir, 'python.exe'), path.resolve(dir, '../python.exe')]
+    : [path.join(dir, 'python3'), path.join(dir, 'python')];
+  return candidates.find((file) => fs.existsSync(file)) || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
+function a100Failure(model, detail, status = 502) {
+  const reason = /503|quota|usage limit|capacity|配额/i.test(detail)
+    ? 'A100 暂无可用算力或配额不足'
+    : 'A100 执行失败，请检查会话、ComfyUI 和 int8_convrot 权重';
+  return {
+    status,
+    body: {
+      code: 'COLAB_A100_FAILED',
+      error: `${reason}。请用同一账号打开内置 ${model.localNotebook} 初始化 A100，或改用 T4 的 colab/talking-sonic。\n${detail}`,
+      notebookUrl: model.notebookUrl,
+      localFile: model.localNotebook,
+      alternative: 'talking-sonic',
+    },
+  };
+}
+
 const accountLocks = new Map();
 
 async function withAccountLock(key, fn) {
@@ -603,8 +768,15 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
   }
   const configPath = resolveAccountConfigPath(ctx, accountId);
 
+  const isA100 = model.computeTier === 'A100';
+  if (isA100 && body?.testMode !== true &&
+      (!hasText(body?.image || body?.images?.[0]) || !hasText(body?.reference_audio || body?.audio) ||
+       (body?.images?.length || 0) + Number(hasText(body?.image)) !== 1)) {
+    return { status: 400, body: { error: '请提供 1 张人像图（image/images）和驱动音频（reference_audio/audio）。' } };
+  }
+
   return withAccountLock(accountId || configPath || 'default-cli', async () => {
-    const leaseId = 'pg-' + Date.now().toString(36);
+    const leaseId = 'pg-' + randomUUID();
     const leases = ctx?.store?.read?.('cli-leases') || {};
     leases[leaseId] = {
       accountId: accountId || (configPath ? 'bound' : 'default-cli'),
@@ -629,18 +801,38 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
         };
       }
       fs.writeFileSync(tmpFile, scriptSource, 'utf8');
-      const timeoutSec = Math.max(60, Math.min(260, Number(model.timeoutSeconds || 180)));
+      const timeoutSec = Math.max(60, Math.min(isA100 ? 900 : 260, Number(model.timeoutSeconds || 180)));
       const configArgs = configPath ? ['--config', configPath] : [];
       const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
-      const args = [...configArgs, 'run', ...gpuArgs, '--timeout', String(timeoutSec), tmpFile];
+      const timeoutArgs = ['--timeout', String(timeoutSec)];
       const timeoutMs = (timeoutSec + 20) * 1000;
       let res;
+      let allocated = false;
       try {
-        res = await runColabCommand(cliBin, args, timeoutMs);
+        if (isA100) {
+          const list = await runColabCommand(cliBin, [...configArgs, 'sessions'], 20000);
+          if (list.code !== 0) {
+            res = list;
+          } else {
+            const session = findA100(list.stdout);
+            if (session?.name) {
+              res = await runColabCommand(cliBin, [...configArgs, 'exec', '-s', session.name, '-f', tmpFile, ...timeoutArgs], timeoutMs);
+            } else if (session?.endpoint) {
+              res = await runColabCommand(cliPython(cliBin),
+                ['-c', webSessionScript, configPath, session.endpoint, tmpFile, String(timeoutSec)], timeoutMs);
+            }
+          }
+        }
+        if (!res) {
+          allocated = true;
+          const args = [...configArgs, 'run', ...gpuArgs, '--session', leaseId, ...timeoutArgs, tmpFile];
+          res = await runColabCommand(cliBin, args, timeoutMs);
+        }
       } catch (err) {
-        // 若 colab run 超时被强杀，额外尝试清理本次临时会话，防止远端 GPU/CPU 实例残留扣费。
-        await runColabCommand(cliBin, [...configArgs, 'stop', '--all'], 20000).catch(() => null);
-        return { status: 504, body: { code: 'COLAB_EXEC_TIMEOUT', error: err?.message || 'Colab CLI 执行超时（已尝试释放远端会话）' } };
+        // 仅清理本次申请的临时会话，绝不影响用户的在线会话。
+        if (allocated) await runColabCommand(cliBin, [...configArgs, 'stop', '-s', leaseId], 20000).catch(() => null);
+        if (isA100) return a100Failure(model, err.message, 504);
+        return { status: 504, body: { code: 'COLAB_EXEC_TIMEOUT', error: err.message } };
       }
       if (res.code !== 0) {
         const detail = (res.stderr || res.stdout || '').slice(-400);
@@ -648,6 +840,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
           /auth|login|logged in|not authenticated|credential|token|unauthoriz|oauth|401|no such file.*config|missing.*config/i.test(
             detail,
           );
+        if (isA100 && !looksLikeAuthError) return a100Failure(model, detail);
         if (looksLikeAuthError || !configPath) {
           return {
             status: looksLikeAuthError ? 401 : 502,
@@ -673,6 +866,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
         .reverse()
         .find((l) => l.includes(marker));
       if (!line) {
+        if (isA100) return a100Failure(model, '未收到 MiniMax-H3 成片');
         return { status: 502, body: { error: 'Colab 远端任务未返回可解析产物' } };
       }
       const payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length));

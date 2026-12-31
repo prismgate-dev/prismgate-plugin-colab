@@ -118,5 +118,18 @@
     "computeTier": "T4",
     "samplePrompt": "你好，这是 Sonic 口播模型试运行测试（自动构造人像与示例音频）",
     "testMediaHint": "portrait+audio"
+  },
+  {
+    "id": "talking-minimax-h3",
+    "title": "MiniMax-H3 数字人口播（A100 量化版）",
+    "description": "MiniMax-H3 数字人口播（A100 量化版），使用 ComfyUI v3 和 int8_convrot。优先复用在线 A100，也可由 CLI 申请 A100 或通过内置 Notebook 初始化。",
+    "input": "1 张人像图与驱动音频，可选 prompt、fps",
+    "timeoutSeconds": 900,
+    "category": "video",
+    "computeTier": "A100",
+    "samplePrompt": "A person speaking naturally to the camera with clear lip sync and subtle eye contact.",
+    "testMediaHint": "portrait+audio",
+    "notebookUrl": "https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb",
+    "localNotebook": "notebooks/MiniMax_H3_A100.ipynb"
   }
 ]

@@ -5,7 +5,7 @@ import { resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from '.
 
 /**
  * Google Colab 独立 Node 插件（声明式配方清单 + 零硬编码隔离 CLI 执行器）。
- * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json CPU/T4 配方、
+ * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json CPU/T4/A100 配方、
  * 按账号独立配置绑定与自动租约释放。
  */
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -29,11 +29,15 @@ export function planCompute(modelId, state = {}) {
     const ready = Array.isArray(runtime.readyModels) && runtime.readyModels.includes(modelId);
     return { ...plan, runtimeId: runtime.id, action: ready ? 'reuse' : 'prepare', release: false };
   }
-  if (state.allocationFailed || state.eligible === false || model.notebookUrl) return { ...plan, ...fallback };
+  if (state.allocationFailed || state.eligible === false) return { ...plan, ...fallback };
   return { ...plan, action: 'confirm_allocation', release: true };
 }
 
-const guides = () => [];
+const guides = () => COLAB_MODELS.filter((model) => model.notebookUrl).map((model) => ({
+  title: 'MiniMax-H3 A100 量化版 Notebook',
+  url: model.notebookUrl,
+  localFile: model.localNotebook,
+}));
 
 function offlineResponse(modelId) {
   const model = COLAB_MODELS.find((m) => m.id === modelId);
@@ -41,10 +45,8 @@ function offlineResponse(modelId) {
   return {
     status: 501,
     body: {
-      code: model.notebookUrl ? 'NOTEBOOK_REQUIRED' : 'CLI_RUNTIME_UNBOUND',
-      error: model.notebookUrl
-        ? '请在同一账号连接 A100 并完成 Notebook 初始化。'
-        : model.title + ' 需要 ' + model.computeTier + ' 运行时，尚未绑定 CLI，未申请机器。',
+      code: 'CLI_RUNTIME_UNBOUND',
+      error: model.title + ' 需要 ' + model.computeTier + ' 运行时，尚未绑定 CLI，未申请机器。',
       ...(model.notebookUrl && { notebookUrl: model.notebookUrl, alternative: 'talking-sonic' }),
     },
   };
@@ -121,7 +123,7 @@ export default ({ webProvider }) => {
       const cliAccountId = boundAcc?.id;
       const hasEnabledOrBound = Boolean(enabledAccounts.length > 0 || cliAccountId || defaultConfigPath);
       return COLAB_MODELS.map((model) => {
-        const canRunCli = Boolean(cliBin && !model.notebookUrl && hasEnabledOrBound);
+        const canRunCli = Boolean(cliBin && hasEnabledOrBound);
         const activeAccountId = cliAccountId || enabledAccounts[0]?.id;
         return {
           ...model,
@@ -138,7 +140,7 @@ export default ({ webProvider }) => {
     async execute(ctx, req = {}) {
       const modelId = req.model || req.body?.model;
       const model = COLAB_MODELS.find((m) => m.id === modelId);
-      if (!model || model.notebookUrl) return offlineResponse(modelId);
+      if (!model) return offlineResponse(modelId);
       const result = await executeColabRecipe(ctx, {
         accountId: req.accountId,
         model,
