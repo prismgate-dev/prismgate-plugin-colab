@@ -14,6 +14,43 @@ import { asyncTranscription, resolveColabCli, resolveAccountConfigPath, executeC
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const COLAB_MODELS = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'recipes.json'), 'utf8'));
 
+function recipeBadge(model) {
+  return model?.computeTier === 'T4' ? 'T4' : 'CPU';
+}
+
+function recipeOfflineGuide(model, reason) {
+  const tier = recipeBadge(model);
+  return {
+    label: '未连接',
+    detail: reason || `${model?.title || model?.id} 需要 ${tier} 运行时，尚未绑定 CLI 或账号。`,
+    actionLabel: '查看部署说明',
+    action: 'open_notebook',
+  };
+}
+
+function decorateRecipe(model, extra = {}) {
+  return {
+    ...model,
+    badge: recipeBadge(model),
+    canTestWhenOffline: true,
+    ...extra,
+  };
+}
+
+function accountMetrics(info = {}) {
+  const metrics = [];
+  if (Number.isFinite(info.computeUnits)) {
+    metrics.push({ key: 'computeUnits', label: '计算单元', value: info.computeUnits, unit: 'CU' });
+  }
+  if (Number.isFinite(info.unitsPerHour)) {
+    metrics.push({ key: 'unitsPerHour', label: '消耗速率', value: info.unitsPerHour, unit: 'CU/h' });
+  }
+  if (Number.isSafeInteger(info.runtimeCount) && info.runtimeCount >= 0) {
+    metrics.push({ key: 'runtimeCount', label: '已分配运行时', value: info.runtimeCount });
+  }
+  return metrics;
+}
+
 // 纯预检，绝不在浏览模型、报价或刷新账号时申请机器。
 export function planCompute(modelId, state = {}) {
   const model = COLAB_MODELS.find((m) => m.id === modelId);
@@ -131,16 +168,17 @@ export default ({ webProvider }) => {
           return null;
         }),
       ]);
-      return {
+      const info = {
         tier,
         computeUnits: balance?.currentBalance,
         unitsPerHour: balance?.consumptionRateHourly,
         runtimeCount: balance?.assignmentsCount,
         eligibleGpus: balance?.eligibleGpus,
       };
+      return { ...info, metrics: accountMetrics(info) };
     },
     async discoverModels(_ctx, account) {
-      return COLAB_MODELS.map(model => recipeForAccount(model, account.accountInfo));
+      return COLAB_MODELS.map(model => decorateRecipe(recipeForAccount(model, account.accountInfo)));
     },
     async execute(ctx, { account, model, body }) {
       return executeColabRecipe(ctx, {
@@ -176,12 +214,13 @@ export default ({ webProvider }) => {
         const bound = standalone || Boolean(planAccount && resolveAccountConfigPath(ctx, planAccount));
         const offline = !cli || (!accountId && !standalone);
         const reason = row?.unavailableMessage || (!cli ? '未安装 Google Colab CLI' : '暂无可用的 Colab 账号');
-        return {
+        return decorateRecipe({
           ...(row || model),
           offline,
           accountId: offline ? undefined : accountId,
           accountIds: offline ? [] : row?.accountIds || [],
           ...(offline && { eligibleAccountCount: 0, unavailableReason: reason, unavailableMessage: reason }),
+          ...(offline && { offlineGuide: recipeOfflineGuide(model, reason) }),
           computePlan: {
             ...planCompute(model.id, {
               accountId: planAccount,
@@ -191,7 +230,18 @@ export default ({ webProvider }) => {
             cliBinaryFound: cli,
             cliConfigBound: bound,
           },
-        };
+        });
+      });
+    },
+    async accounts(ctx, op, args = {}) {
+      const rows = await base.accounts(ctx, op, args);
+      if (op !== 'accounts' || !Array.isArray(rows)) return rows;
+      return rows.map(row => {
+        if (!row?.accountInfo) return row;
+        const metrics = Array.isArray(row.accountInfo.metrics) && row.accountInfo.metrics.length
+          ? row.accountInfo.metrics
+          : accountMetrics(row.accountInfo);
+        return { ...row, accountInfo: { ...row.accountInfo, metrics } };
       });
     },
     async execute(ctx, req = {}) {

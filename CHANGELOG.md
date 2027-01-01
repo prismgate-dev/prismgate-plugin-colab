@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.3.0
+
+- 原子模型声明 `badge`、`offlineGuide` 与 `canTestWhenOffline`，保留 A100 Notebook 引导与三个原子模型。
+- 账号权益补充通用 `metrics`，同时保留 `computeUnits` / `unitsPerHour`。
+- 配置读取优先使用 `ctx.config.get()`，并兼容旧的 `ctx.store`。
+
 ## 1.2.0
 
 - Whisper 支持异步提交和轮询，长音频自动转入后台，CLI 执行上限为 10 分钟。

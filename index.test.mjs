@@ -141,7 +141,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   ]);
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
-  assert.equal(manifest.version, '1.2.0');
+  assert.equal(manifest.version, '1.3.0');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -275,6 +275,63 @@ test('Whisper 同步边界、异步轮询、重复取回、冷却和执行失败
   assert.equal(failed.status, 502);
   assert.equal(failed.state, 'failed');
   assert.equal(failed.body.error, 'CLI unavailable');
+});
+
+test('原子模型声明 badge、offlineGuide 与 canTestWhenOffline', async () => {
+  const rows = await spec.discoverModels({}, { ...account, accountInfo: { eligibleGpus: ['T4'] } });
+  assert.deepEqual(rows.map(row => [row.id, row.badge, row.canTestWhenOffline]), [
+    ['whisper-large-v3-turbo', 'CPU', true],
+    ['qwen3-tts', 'T4', true],
+    ['realesrgan-x2plus', 'T4', true],
+  ]);
+  const api = plugin({ webProvider: () => ({
+    accounts: async () => [],
+    models: async () => [],
+  }) });
+  const listed = await api.models({ store: { read: () => undefined } });
+  assert.equal(listed.length, 3);
+  for (const row of listed) {
+    assert.equal(row.canTestWhenOffline, true);
+    assert.ok(['CPU', 'T4'].includes(row.badge));
+    assert.equal(row.offline, true);
+    assert.equal(row.offlineGuide.action, 'open_notebook');
+    assert.ok(row.offlineGuide.label && row.offlineGuide.detail && row.offlineGuide.actionLabel);
+  }
+});
+
+test('账号权益补充 metrics 并保留旧计算单元字段', async () => {
+  const info = await spec.readAccountInfo({
+    webEval: async () => 'Colab Pro',
+    webFetch: async () => ({
+      ok: true, status: 200,
+      text: () => JSON.stringify({ currentBalance: 12.5, consumptionRateHourly: 1.5, assignmentsCount: 1, eligibleGpus: ['T4'] }),
+    }),
+  }, account);
+  assert.equal(info.computeUnits, 12.5);
+  assert.equal(info.unitsPerHour, 1.5);
+  assert.deepEqual(info.metrics.map(item => item.key), ['computeUnits', 'unitsPerHour', 'runtimeCount']);
+});
+
+test('配置读取优先 ctx.config.get，并兼容旧 store', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'pg-colab-cfg-'));
+  const commands = [];
+  const ctx = {
+    dataDir,
+    config: { get: () => ({ reuseSession: false, idleTimeoutSec: 60 }) },
+    store: { read: key => {
+      if (key === 'plugin-config/colab') return { reuseSession: true, idleTimeoutSec: 300 };
+      if (key === 'runtime-config') return { cliPath: process.execPath };
+    } },
+  };
+  await executeColabRecipe(ctx, { model: { id: 'whisper-large-v3-turbo', computeTier: 'CPU' }, body: { audio: 'YQ==' } }, {
+    run: async (_bin, args) => {
+      commands.push(args);
+      return { code: 0, stdout: '__PG_COLAB_RESULT__{"text":"hi","srt":"hi","segments":[{"start":0,"end":1}]}' };
+    },
+    scheduleCleanup: async () => {},
+  });
+  assert.deepEqual(commands.map(args => args[0]), ['run']);
+  rmSync(dataDir, { recursive: true, force: true });
 });
 
 test('后台任务完成后保留半小时', async t => {

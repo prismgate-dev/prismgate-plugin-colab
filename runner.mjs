@@ -443,7 +443,11 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
   } catch (err) {
     return { status: 400, body: { code: 'INVALID_INPUT', error: err.message } };
   }
-  const cfg = ctx.store?.read?.('plugin-config/colab') || {};
+  const asConfig = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+  const cfg = asConfig(ctx.config?.get?.())
+    || asConfig(ctx.store?.read?.('plugin-config/colab'))
+    || asConfig(ctx.store?.read?.('ext-config/colab'))
+    || {};
   const reuseSession = cfg.reuseSession ?? true;
   const idleTimeoutSec = cfg.idleTimeoutSec ?? 300;
   const idleDirectory = path.join(ctx.dataDir || path.join(os.tmpdir(), 'prismgate-colab'), 'idle-sessions');
