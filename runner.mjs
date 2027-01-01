@@ -168,17 +168,28 @@ def stamp(t):
 
 
 def transcribe(media):
-    install("faster-whisper>=1.1.0,<2")
+    install("faster-whisper>=1.1.0,<2", "soundfile")
+    import os
+    import tempfile
     from faster_whisper import WhisperModel
     model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
-    stream, info = model.transcribe(io.BytesIO(media), word_timestamps=True)
-    segments, cues = [], []
-    for seg in stream:
-        if not seg.text.strip():
-            continue
-        words = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words or []]
-        segments.append(dict(start=seg.start, end=seg.end, text=seg.text, words=words))
-        cues.append(f"{len(segments)}\n{stamp(seg.start)} --> {stamp(seg.end)}\n{seg.text.strip()}\n")
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    try:
+        tmp.write(media)
+        tmp.close()
+        stream, info = model.transcribe(tmp.name, word_timestamps=True)
+        segments, cues = [], []
+        for seg in stream:
+            if not seg.text.strip():
+                continue
+            words = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words or []]
+            segments.append(dict(start=seg.start, end=seg.end, text=seg.text, words=words))
+            cues.append(f"{len(segments)}\n{stamp(seg.start)} --> {stamp(seg.end)}\n{seg.text.strip()}\n")
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
     if not segments:
         raise ValueError("未识别到语音")
     return dict(text="".join(s["text"] for s in segments).strip(), language=info.language,

@@ -1,5 +1,8 @@
 # 更新日志
 
+## 1.1.2
+- 修复 Colab Python 3.13 + PyAV 在 `faster-whisper` 中直接从 `io.BytesIO` 解码音频报错的问题，改为写入临时文件传路径并在完成后自动清理。
+
 ## 1.1.1
 - 修复 Colab T4（Turing 架构无原生 BF16）运行 `qwen3-tts` 时 `float16` 采样溢出触发 `CUDA error: device-side assert triggered` 的问题，改为 `torch.float32`（0.6B 权重约 2.4GB，T4 16GB 稳定零溢出）。
 
