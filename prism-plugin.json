@@ -1,6 +1,6 @@
 {
   "id": "colab",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "protocolVersion": 1,
   "name": "Google Colab",
   "family": "Google",
@@ -56,6 +56,25 @@
     "audio",
     "speech",
     "music"
+  ],
+  "configSchema": [
+    {
+      "key": "reuseSession",
+      "label": "复用会话",
+      "description": "优先复用同一 CLI 账号下空闲且算力匹配的会话。",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "idleTimeoutSec",
+      "label": "会话空闲回收时间",
+      "description": "插件创建的会话空闲达到该秒数后释放。",
+      "type": "number",
+      "default": 300,
+      "min": 60,
+      "max": 1800,
+      "step": 60
+    }
   ],
   "entry": "index.mjs"
 }

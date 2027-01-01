@@ -673,44 +673,75 @@ with tempfile.TemporaryDirectory() as td:
   }
 }
 
-// google-colab-cli 0.8.1 用 [?] 标记仅存在于网页端的会话，exec 只能识别本地名称。
-function findA100(output) {
-  let webSession;
-  for (const line of output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)) {
-    const row = /^\s*\[([^\]]+)\]\s+(\S+)\s*\|\s*Hardware:\s*A100\b/i.exec(line);
-    if (row) {
-      if (row[1] !== '?') return { name: row[1] };
-      webSession ??= { endpoint: row[2] };
-    } else if (/^\s*[\w.-]+\s+.*\bA100\b/i.test(line)) {
-      return { name: line.trim().split(/\s+/)[0] };
-    }
-  }
-  return webSession;
+// CLI 0.8.1 的 status 只列出具备本地名称和可检查空闲状态的会话。
+function idleSessionNames(output, accelerator) {
+  return output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).flatMap(line => {
+    const row = /^\s*\[([\w.-]+)\]\s+\S+\s*\|\s*Hardware:\s*(CPU|T4)\s*\|.*\|\s*Status:\s*IDLE\s*$/i.exec(line);
+    return row && row[2].toUpperCase() === accelerator ? [row[1]] : [];
+  });
 }
 
-// 使用 CLI 自带客户端重新核对当前账号的 endpoint，代理凭据只在 Python 进程内使用。
-const webSessionScript = `
-import sys
-from pathlib import Path
-from colab_cli.common import state
-from colab_cli.runtime import ColabRuntime
-from colab_cli.commands.execution import _make_script_output_hook, _exit_code_from_outputs
+const managedSessionName = /^pg-[a-f0-9-]{36}$/;
+const idleTicketName = /^idle-[a-f0-9-]{36}$/;
 
-config, endpoint, script, timeout = sys.argv[1:]
-state.config_path = config or None
-assignment = next((a for a in state.client.list_assignments()
-                   if a.endpoint == endpoint and a.accelerator.value == "A100"), None)
-if not assignment:
-    raise RuntimeError("网页 A100 会话已断开，请重新连接")
-proxy = assignment.runtime_proxy_info
-runtime = ColabRuntime(proxy.url, proxy.token)
+function claimIdleSession(directory, name) {
+  try {
+    const sessionDir = path.join(directory, name);
+    const ticket = fs.readdirSync(sessionDir).find(file => idleTicketName.test(file));
+    if (!ticket) return false;
+    fs.unlinkSync(path.join(sessionDir, ticket));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 宿主会在空闲时回收插件进程，独立的限时清理进程只持有会话名和一次性的票据。
+const cleanupScript = `
+import os, subprocess, sys, time
+ticket, seconds, *command = sys.argv[1:]
+deadline = time.monotonic() + float(seconds)
+while (remaining := deadline - time.monotonic()) > 0:
+    if not os.path.isfile(ticket):
+        sys.exit(0)
+    time.sleep(min(remaining, 3))
 try:
-    outputs = runtime.execute_code(Path(script).read_text(encoding="utf-8"),
-                                   output_hook=_make_script_output_hook(), timeout=float(timeout))
-    sys.exit(_exit_code_from_outputs(outputs))
-finally:
-    runtime.stop(shutdown_kernel=False)
+    os.unlink(ticket)
+except FileNotFoundError:
+    sys.exit(0)
+for attempt in range(3):
+    try:
+        if subprocess.run(command, timeout=20).returncode == 0:
+            break
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(5)
+try:
+    os.rmdir(os.path.dirname(ticket))
+except OSError:
+    pass
 `;
+
+async function scheduleSessionCleanup(cliBin, args, directory, name, seconds) {
+  const sessionDir = path.join(directory, name);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const ticket = path.join(sessionDir, 'idle-' + randomUUID());
+  fs.writeFileSync(ticket, '', { flag: 'wx' });
+  try {
+    await new Promise((resolve, reject) => {
+      const watcher = spawn(cliPython(cliBin), ['-c', cleanupScript, ticket, String(seconds), cliBin, ...args],
+        { detached: true, windowsHide: true, stdio: 'ignore' });
+      watcher.once('error', reject);
+      watcher.once('spawn', () => {
+        watcher.unref();
+        resolve();
+      });
+    });
+  } catch (error) {
+    fs.unlinkSync(ticket);
+    throw error;
+  }
+}
 
 function cliPython(cliBin) {
   const dir = path.dirname(fs.realpathSync(cliBin));
@@ -762,17 +793,24 @@ async function withAccountLock(key, fn) {
   const next = new Promise((r) => {
     release = r;
   });
-  accountLocks.set(key, prev.then(() => next));
+  const queued = prev.then(() => next);
+  accountLocks.set(key, queued);
   await prev;
   try {
     return await fn();
   } finally {
     release();
-    if (accountLocks.get(key) === next) accountLocks.delete(key);
+    if (accountLocks.get(key) === queued) accountLocks.delete(key);
   }
 }
 
-export async function executeColabRecipe(ctx, { accountId, model, body }) {
+export async function executeColabRecipe(ctx, { accountId, model, body }, {
+  run = runColabCommand, scheduleCleanup = scheduleSessionCleanup,
+} = {}) {
+  const cfg = ctx.store?.read?.('plugin-config/colab') || {};
+  const reuseSession = cfg.reuseSession ?? true;
+  const idleTimeoutSec = cfg.idleTimeoutSec ?? 300;
+  const idleDirectory = path.join(ctx.dataDir || path.join(os.tmpdir(), 'prismgate-colab'), 'idle-sessions');
   const cliBin = resolveColabCli(ctx);
   if (!cliBin) {
     return {
@@ -793,7 +831,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
     return { status: 400, body: { error: '请提供 1 张人像图（image/images）和驱动音频（reference_audio/audio）。' } };
   }
 
-  return withAccountLock(accountId || configPath || 'default-cli', async () => {
+  return withAccountLock(configPath || 'default-cli', async () => {
     const leaseId = 'pg-' + randomUUID();
     const leases = ctx?.store?.read?.('cli-leases') || {};
     leases[leaseId] = {
@@ -824,33 +862,44 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
       const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
       const timeoutArgs = ['--timeout', String(timeoutSec)];
       const timeoutMs = (timeoutSec + 20) * 1000;
+      const stopArgs = name => [...configArgs, 'stop', '-s', name];
       let res;
       let allocated = false;
+      let managedName;
       try {
-        if (isA100) {
-          const list = await runColabCommand(cliBin, [...configArgs, 'sessions'], 20000);
-          if (list.code !== 0) {
-            res = list;
-          } else {
-            const session = findA100(list.stdout);
-            if (session?.name) {
-              res = await runColabCommand(cliBin, [...configArgs, 'exec', '-s', session.name, '-f', tmpFile, ...timeoutArgs], timeoutMs);
-            } else if (session?.endpoint) {
-              res = await runColabCommand(cliPython(cliBin),
-                ['-c', webSessionScript, configPath, session.endpoint, tmpFile, String(timeoutSec)], timeoutMs);
-            }
+        if (reuseSession && !isA100) {
+          const status = await run(cliBin, [...configArgs, 'status'], 20000).catch(() => null);
+          const names = status?.code === 0 ? idleSessionNames(status.stdout, model.computeTier) : [];
+          const name = names.find(name => managedSessionName.test(name)
+            ? claimIdleSession(idleDirectory, name)
+            : false) || names.find(name => !managedSessionName.test(name));
+          if (name) {
+            if (managedSessionName.test(name)) managedName = name;
+            res = await run(cliBin, [...configArgs, 'exec', '-s', name, '-f', tmpFile, ...timeoutArgs], timeoutMs);
           }
         }
         if (!res) {
           allocated = true;
-          const args = [...configArgs, 'run', ...gpuArgs, '--session', leaseId, ...timeoutArgs, tmpFile];
-          res = await runColabCommand(cliBin, args, timeoutMs);
+          if (reuseSession && !isA100) managedName = leaseId;
+          const args = [...configArgs, 'run', ...gpuArgs, '--session', leaseId, ...timeoutArgs,
+            ...(managedName ? ['--keep'] : []), tmpFile];
+          res = await run(cliBin, args, timeoutMs);
         }
       } catch (err) {
-        // 仅清理本次申请的临时会话，绝不影响用户的在线会话。
-        if (allocated) await runColabCommand(cliBin, [...configArgs, 'stop', '-s', leaseId], 20000).catch(() => null);
+        if (managedName || allocated) await run(cliBin, stopArgs(managedName || leaseId), 20000).catch(() => null);
         if (isA100) return a100Failure(model, err.message, 504);
         return { status: 504, body: { code: 'COLAB_EXEC_TIMEOUT', error: err.message } };
+      }
+      if (managedName) {
+        if (res.code === 0) {
+          try {
+            await scheduleCleanup(cliBin, stopArgs(managedName), idleDirectory, managedName, idleTimeoutSec);
+          } catch {
+            await run(cliBin, stopArgs(managedName), 20000).catch(() => null);
+          }
+        } else {
+          await run(cliBin, stopArgs(managedName), 20000).catch(() => null);
+        }
       }
       if (res.code !== 0) {
         const detail = (res.stderr || res.stdout || '').slice(-400);

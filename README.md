@@ -6,7 +6,7 @@
 
 1. 在「登录账号」中点击「一键网页登录」，登录你的 Google 账号后可查看当前订阅（Colab Pro / Pro+）和剩余计算单元。
 2. 在「模型能力」中查看各个配方的硬件要求（CPU / T4）、输入格式与默认超时时间。
-3. **CPU 与 T4 配方**：依赖本机 `google-colab-cli` 完成远端分配与执行，任务结束或超时后会自动释放远端实例以防持续扣费。
+3. **CPU 与 T4 配方**：依赖本机 `google-colab-cli` 完成远端分配与执行，默认优先复用同一 CLI 账号下空闲且算力匹配的会话。插件创建的会话默认空闲 300 秒后回收，可在独立配置中调整，关闭复用后新任务按次释放实例。
 
 ## 按账号判断配方资格
 
@@ -17,7 +17,7 @@
 | 硬件规格 | 代表配方 | 说明 |
 | --- | --- | --- |
 | CPU | `kokoro-tts`、`whisper-srt`、`stem-split`、`video-to-gif` | 轻量处理，分配快、算力消耗极低 |
-| T4 GPU | `rmbg`、`talking-sonic`、`voice-clone`、`foley`、`music-acestep`、`upscale-rife`、`ltx-video`、`sdxl-lightning` | 按次自动申请与释放；短时连续频繁申请可能触发后端 `503` 库存限流 |
+| T4 GPU | `rmbg`、`talking-sonic`、`voice-clone`、`foley`、`music-acestep`、`upscale-rife`、`ltx-video`、`sdxl-lightning` | 支持复用空闲实例。短时频繁申请可能触发后端 `503` 库存限流 |
 
 ## MiniMax-H3 数字人口播（仅限网页 Notebook）
 
