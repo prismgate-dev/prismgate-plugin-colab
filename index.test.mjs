@@ -142,7 +142,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   assert.equal(recipes.find(r => r.id === 'whisper-large-v3-turbo').category, 'transcribe');
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio', 'transcribe']);
-  assert.equal(manifest.version, '1.3.2');
+  assert.equal(manifest.version, '1.3.3');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -255,7 +255,7 @@ test('Whisper 同步边界、异步轮询、重复取回、冷却和执行失败
   run = () => gate.promise;
   const pending = await submit({ file: 'data:audio/wav;base64,' + 'A'.repeat(1500004) });
   assert.ok(pending.remote);
-  assert.deepEqual(pending, { status: 202, remote: pending.remote, state: 'processing', body: { status: 'processing' } });
+  assert.deepEqual(pending, { status: 202, remote: pending.remote, keepAliveMs: 720_000, state: 'processing', body: { status: 'processing' } });
   assert.deepEqual(await poll(pending.remote), pending);
   gate.resolve(success);
   await new Promise(resolve => setImmediate(resolve));
@@ -345,4 +345,81 @@ test('后台任务完成后保留半小时', async t => {
   assert.equal((await poll()).status, 400);
   t.mock.timers.tick(30 * 60_000);
   assert.equal((await poll()).status, 404);
+});
+
+test('Whisper 完成后重建插件可凭原账号和任务读回，不保存输入、凭据或 CLI 日志', async () => {
+  const rows = new Map();
+  const ctx = { store: { read: k => structuredClone(rows.get(k)), save: (k,v) => rows.set(k, structuredClone(v)) } };
+  const req = { accountId: 'alice', runId: 'one', model: recipes[0].id, body: { async: true, audio: 'private-sample' } };
+  let calls = 0;
+  const create = () => {
+    const api = plugin({ webProvider: () => ({
+      accounts: () => [account],
+      execute: () => {
+        calls++;
+        return { status: 200, body: { text: '你好', language: 'zh', segments: [], srt: '字幕', logs: 'private-log' } };
+      },
+    }) });
+    api.models = () => [{ id: req.model, accountId: req.accountId }];
+    return api;
+  };
+  const first = create();
+  const { remote, keepAliveMs } = await first.execute(ctx, req);
+  assert.ok(keepAliveMs > 600_000 && keepAliveMs <= 900_000);
+  await new Promise(resolve => setImmediate(resolve));
+  const restored = create();
+  const poll = { task: 'one', runId: req.runId, accountId: req.accountId, remote };
+  for (const override of [{ accountId: 'bob' }, { runId: 'other' }, { accountId: undefined }])
+    assert.equal((await restored.execute(ctx, { ...poll, ...override })).status, 404);
+  const result = await restored.execute(ctx, poll);
+  assert.equal(result.state, 'succeeded');
+  assert.equal(result.body.text, '你好');
+  assert.equal(result.body.srt, '字幕');
+  assert.deepEqual(await restored.execute(ctx, poll), result);
+  assert.equal(calls, 1);
+  assert.doesNotMatch(JSON.stringify([...rows]), /private-sample|private-log/);
+});
+
+test('Whisper 进程中断、执行失败和到期后均不重跑，不跨任务取回', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const { transcriptionJobs } = await import('./transcription-jobs.mjs');
+  const rows = new Map();
+  const ctx = { store: { read: k => structuredClone(rows.get(k)), save: (k,v) => rows.set(k, structuredClone(v)) } };
+  const jobs = transcriptionJobs();
+  const req = { accountId: 'account', runId: 'job' };
+  let calls = 0;
+  const pending = jobs.submit(ctx, req, () => { calls++; return new Promise(() => {}); });
+  const failed = jobs.submit(ctx, { ...req, runId: 'job2' }, () => { calls++; throw Error('private-trace'); });
+  await new Promise(resolve => setImmediate(resolve));
+  const other = transcriptionJobs();
+  const poll = () => other.poll(ctx, { ...req, remote: pending.remote });
+  assert.equal(poll().body.code, 'COLAB_RUN_INTERRUPTED');
+  assert.equal(poll().state, 'failed');
+  assert.equal(other.poll(ctx, { ...req, runId: 'job2', remote: failed.remote }).body.code, 'COLAB_EXEC_FAILED');
+  assert.doesNotMatch(JSON.stringify([...rows]), /private-trace/);
+  t.mock.timers.tick(30 * 60_000 + 1);
+  assert.equal(poll().body.code, 'COLAB_RESULT_MISSING');
+  assert.deepEqual([...rows.values()], [[]]);
+  assert.equal(calls, 2);
+});
+
+test('转写登记失败时不得启动 CLI，完成存储失败时仍可从原进程取回', async () => {
+  const { transcriptionJobs } = await import('./transcription-jobs.mjs');
+  let blocked = true;
+  let data;
+  const ctx = { store: {
+    read: () => structuredClone(data),
+    save: (_key, value) => { if (blocked) throw Error('storage'); data = structuredClone(value); },
+  } };
+  const jobs = transcriptionJobs();
+  let calls = 0;
+  const run = () => { calls++; return { status: 200, body: { text: 'test' } }; };
+  assert.throws(() => jobs.submit(ctx, {}, run), /storage/);
+  blocked = false;
+  const { remote } = jobs.submit(ctx, {}, run);
+  blocked = true;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(jobs.poll(ctx, { remote }).body.recoveryUnavailable, true);
+  assert.equal(jobs.poll(ctx, { remote }).body.text, 'test');
 });
