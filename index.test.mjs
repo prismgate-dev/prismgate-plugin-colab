@@ -51,3 +51,11 @@ test('权益与 CLI 区分失效、验证、算力与配额异常', async () => 
   assert.equal(classifyCliFailure('HTTP 503 capacity'), null);
   assert.equal(classifyCliFailure('checkpoint not found'), null);
 });
+
+test('分配失败才返回模型冷却信号，身份验证保持原有处理', async () => {
+  const { allocationFailure } = await import('./runner.mjs');
+  for (const detail of ['HTTP 503 while allocating T4', 'HTTP 503 capacity limit', 'HTTP 429 while allocating T4']) {
+    assert.deepEqual(allocationFailure(detail), { status: 429, retryable: true, cooldownScope: 'model', retryAfterMs: 120000, body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } });
+  }
+  for (const detail of ['HTTP 503 upstream', 'HTTP 429 during execution', 'captcha HTTP 429', 'HTTP 401', 'HTTP 403']) assert.equal(allocationFailure(detail), null);
+});

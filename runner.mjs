@@ -731,6 +731,13 @@ export function classifyCliFailure(detail) {
   return null;
 }
 
+export function allocationFailure(detail) {
+  if (classifyCliFailure(detail)) return null;
+  if (!/(?:\b(?:429|503)\b[^\n]*(?:allocat|capacity|limit|gpu|t4)|(?:allocat|capacity|limit|gpu|t4)[^\n]*\b(?:429|503)\b)/i.test(detail)) return null;
+  return { status: 429, retryable: true, cooldownScope: 'model', retryAfterMs: 120000,
+    body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } };
+}
+
 function a100Failure(model, detail, status = 502) {
   const reason = /503|quota|usage limit|capacity|配额/i.test(detail)
     ? 'A100 暂无可用算力或配额不足'
@@ -859,6 +866,8 @@ export async function executeColabRecipe(ctx, { accountId, model, body }) {
             },
           };
         }
+        const limited = allocated && allocationFailure(detail);
+        if (limited) return limited;
         if (isA100) return a100Failure(model, detail);
         return {
           status: 502,
