@@ -12,22 +12,22 @@
 
 刷新账号后，CPU 配方无需 GPU 资格。GPU 配方优先采用该账号返回的清单，空清单表示当前没有可申请的 GPU。缺少清单时，已知 Free、Pro 和 Pro+ 档均预检 T4。套餐也未知时，请先刷新账号权益。资格预检不申请机器，也不保证有库存。
 
-## 配方硬件分层
+## v1.1.0 模型
 
-| 硬件规格 | 代表配方 | 说明 |
-| --- | --- | --- |
-| CPU | `kokoro-tts`、`whisper-srt`、`stem-split`、`video-to-gif` | 轻量处理，分配快、算力消耗极低 |
-| T4 GPU | `rmbg`、`talking-sonic`、`voice-clone`、`foley`、`music-acestep`、`upscale-rife`、`ltx-video`、`sdxl-lightning` | 支持复用空闲实例。短时频繁申请可能触发后端 `503` 库存限流 |
+安装 `pip install google-colab-cli`，运行 `colab auth login`，多账号分别绑定 CLI 配置。输入媒体用 Base64 或 Data URL，也可放在 `file`。试运行同样需要真实输入。首次运行会在远端安装依赖并下载权重，单次超时 1200 秒。
+
+| 模型 | 运行时 | 输入与输出 | 许可 |
+| --- | --- | --- | --- |
+| `whisper-large-v3-turbo` | CPU，0 CU | `audio` → faster-whisper large-v3-turbo INT8，返回 text、language、segments（含 words 和秒级起止时间）、srt | MIT |
+| `qwen3-tts` | T4 16 GB | `input` 朗读文本 → FP16 合成 WAV。默认用 0.6B-CustomVoice 的 Vivian 音色。提供 `ref_audio`（兼容 `reference_audio`，建议约 3 秒清晰且获授权的 WAV）时改用 0.6B-Base 克隆声音。可传参考音频原文 `ref_text`，省略时仅提取说话人向量 | Apache-2.0 |
+| `realesrgan-x2plus` | T4 16 GB | `image` → spandrel 加载 RealESRGAN_x2plus.pth，FP16 推理，输出宽高各两倍的 RGB PNG | BSD-3-Clause |
+
+`minVramGb` 为规划估值，实际占用随输入大小变化。缺少素材、无有效输出、依赖或推理失败时返回错误。分配阶段限流（429/503）按账号冷却 120 秒，可切换其他账号。会话配置为 `reuseSession` 和 `idleTimeoutSec`。
 
 ## MiniMax-H3 数字人口播（仅限网页 Notebook）
 
-当前 CLI 不支持直接申请 A100。网关目录和 `/v1/models` 仅列出上述 12 个 CPU/T4 配方。Notebook 中关于从 PrismGate 提交任务的旧说明已不适用。
+当前 CLI 不支持直接申请 A100。网关目录和 `/v1/models` 仅列出上述 3 个 CPU/T4 模型。Notebook 中关于从 PrismGate 提交任务的旧说明已不适用。
 
 1. 从插件引导卡片[打开内置 Notebook](https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb)，也可上传插件内的 `notebooks/MiniMax_H3_A100.ipynb`。
 2. 在 Colab 网页端选择 A100，运行前两个代码单元，确认已部署 ComfyUI 的 `MiniMaxH3ReferenceToVideo` 节点和 `int8_convrot` 权重。
 3. 将人像和 WAV 音频放入 `ComfyUI/input`，按第三个代码单元的说明手动调用函数。用完请断开并删除运行时，避免继续计费。
-
-## 注意事项
-
-- 可申请的硬件规格不保证随时有库存，遇到 `HTTP 503` 表示 Colab 区域算力紧张，请稍候重试。
-- 需要通过网关生成口播视频时，可用 T4 配方 `colab/talking-sonic`。

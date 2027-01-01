@@ -21,7 +21,7 @@ test('按账号独立判断 CPU 和 T4，清单优先于套餐', async () => {
     [{ tier: 'Colab Pro' }, true], [{}, false],
   ]) {
     const rows = await spec.discoverModels({}, { ...account, accountInfo });
-    assert.equal(rows.length, 12);
+    assert.equal(rows.length, 3);
     for (const row of rows) {
       assert.notEqual(row.id, 'talking-minimax-h3');
       assert.ok(['CPU', 'T4'].includes(row.computeTier));
@@ -54,10 +54,10 @@ test('权益与 CLI 区分失效、验证、算力与配额异常', async () => 
   assert.equal(classifyCliFailure('checkpoint not found'), null);
 });
 
-test('分配失败才返回模型冷却信号，身份验证保持原有处理', async () => {
+test('分配失败才返回账号冷却信号，身份验证保持原有处理', async () => {
   const { allocationFailure } = await import('./runner.mjs');
   for (const detail of ['HTTP 503 while allocating T4', 'HTTP 503 capacity limit', 'HTTP 429 while allocating T4']) {
-    assert.deepEqual(allocationFailure(detail), { status: 429, retryable: true, cooldownScope: 'model', retryAfterMs: 120000, body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } });
+    assert.deepEqual(allocationFailure(detail), { status: 429, retryable: true, cooldownScope: 'account', retryAfterMs: 120000, body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } });
   }
   for (const detail of ['HTTP 503 upstream', 'HTTP 429 during execution', 'captcha HTTP 429', 'HTTP 401', 'HTTP 403']) assert.equal(allocationFailure(detail), null);
 });
@@ -70,8 +70,8 @@ test('清单声明的默认配置与执行行为一致', () => {
 test('默认复用同账号空闲会话并按配置回收插件创建的会话', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'pg-colab-test-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const model = { id: 'kokoro-tts', computeTier: 'CPU' };
-  const req = { model, body: { input: 'test' } };
+  const model = { id: 'whisper-large-v3-turbo', computeTier: 'CPU' };
+  const req = { model, body: { audio: 'YQ==' } };
   const commands = [];
   const cleanups = [];
   let settings;
@@ -83,7 +83,7 @@ test('默认复用同账号空闲会话并按配置回收插件创建的会话',
   const io = {
     run: async (_bin, args) => {
       commands.push(args);
-      return { code: 0, stdout: args[0] === 'status' ? status : '__PG_COLAB_RESULT__{"ok":true}' };
+      return { code: 0, stdout: args[0] === 'status' ? status : '__PG_COLAB_RESULT__{"text":"hi","srt":"hi","segments":[{"start":0,"end":1}]}' };
     },
     scheduleCleanup: async (_bin, args, directory, name, seconds) => {
       const sessionDir = join(directory, name);
@@ -125,4 +125,83 @@ test('默认复用同账号空闲会话并按配置回收插件创建的会话',
   assert.deepEqual(commands.map(args => args[0]), ['run']);
   assert.ok(!commands[0].includes('--keep'));
   assert.equal(cleanups.length, 2);
+});
+
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { buildRecipeScript } from './runner.mjs';
+
+const source = name => readFileSync(new URL(name, import.meta.url), 'utf8');
+const recipes = JSON.parse(source('./recipes.json'));
+
+test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和原文件', async () => {
+  assert.deepEqual(recipes.map(r => [r.id, r.category, r.computeTier, r.minVramGb, r.license]), [
+    ['whisper-large-v3-turbo', 'audio', 'CPU', 0, 'MIT'],
+    ['qwen3-tts', 'speech', 'T4', 8, 'Apache-2.0'],
+    ['realesrgan-x2plus', 'image', 'T4', 4, 'BSD-3-Clause'],
+  ]);
+  const manifest = JSON.parse(source('./prism-plugin.json'));
+  assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
+  assert.equal(manifest.version, '1.1.0');
+  assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
+  assert.equal(spec.guides().length, 1);
+  const [guide] = spec.guides();
+  assert.equal(guide.title, 'MiniMax-H3 A100 量化版 Notebook');
+  assert.equal(createHash('sha256').update(source(guide.localFile).replaceAll('\r\n', '\n')).digest('hex'),
+    '6f29495e570fee2f8e6b886dee565fc58007b66c0989733502de7894ba3a9cca');
+  assert.equal((await spec.execute({}, { model: 'minimax-h3' })).status, 400);
+});
+
+test('只调用指定推理引擎，测试模式缺素材或缺文案也必须失败', async () => {
+  const runner = source('./runner.mjs');
+  assert.doesNotMatch(runner, /ffmpeg|anullsrc|color=c?=?blue|sd-turbo|syntheticVideo|createTest|talking-sonic|ltx-video|music-acestep|upscale-rife|foley|basicsr/i);
+  assert.match(runner, /WhisperModel\("large-v3-turbo", device="cpu", compute_type="int8"\)/);
+  assert.match(runner, /word_timestamps=True/);
+  assert.match(runner, /Qwen\/Qwen3-TTS-12Hz-0\.6B-Base/);
+  assert.match(runner, /model\.generate_custom_voice/);
+  assert.match(runner, /Qwen3-TTS-12Hz-0.6B-CustomVoice/);
+  assert.doesNotThrow(() => buildRecipeScript('qwen3-tts', { input: '你好' }));
+  assert.match(buildRecipeScript('qwen3-tts', { input: '你好', ref_audio: 'YQ==' }), /YQ==/);
+  assert.throws(() => buildRecipeScript('qwen3-tts', { input: '你好', ref_audio: '!!!' }), /音频/);
+  assert.match(runner, /model\.generate_voice_clone\(/);
+  assert.match(runner, /ModelLoader\(\).load_from_file/);
+  assert.match(runner, /y = model\(x\)/);
+  for (const model of recipes) {
+    assert.equal((await executeColabRecipe({}, { model, body: { testMode: true } })).status, 400);
+  }
+  assert.throws(() => buildRecipeScript('qwen3-tts', { audio: 'YQ==' }), /朗读文本/);
+});
+
+test('Python 内外层脚本均可编译，跨分钟和小时的 SRT 时间正确', () => {
+  for (const { id } of recipes) {
+    const script = buildRecipeScript(id, { file: 'YQ==', input: '你好"\n世界' });
+    const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-X', 'utf8', '-c', `
+import ast, sys
+tree = ast.parse(sys.stdin.read())
+compile(tree, "outer", "exec")
+inner = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("import base64"))
+compile(inner, "inner", "exec")
+exec(inner.split("main(json.load")[0])
+assert stamp(61.125) == "00:01:01,125"
+assert stamp(3600.5) == "01:00:00,500"
+`], { input: script, encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+  }
+});
+
+test('仅分配阶段触发账号冷却，远端错误和残缺产物不会成功', async () => {
+  const ctx = { store: { read: key => key === 'runtime-config' ? { cliPath: process.execPath } : { reuseSession: false } } };
+  const execute = (code, stdout, stderr = '') => executeColabRecipe(ctx,
+    { model: recipes[0], body: { audio: 'YQ==' } }, { run: async () => ({ code, stdout, stderr }) });
+  for (const status of [429, 503]) {
+    const detail = 'HTTP ' + status + ' while allocating T4';
+    const result = await execute(1, '', detail);
+    assert.equal(result.cooldownScope, 'account');
+    assert.equal(result.retryable, true);
+    assert.equal(result.retryAfterMs, 120000);
+    assert.equal((await execute(1, '__PG_COLAB_STARTED__', detail)).status, 502);
+  }
+  for (const data of ['', '{}', '{', '{"audio_b64":"UklGR"}']) {
+    assert.equal((await execute(0, '__PG_COLAB_RESULT__' + data)).status, 502);
+  }
 });

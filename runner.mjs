@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import zlib from 'node:zlib';
+
 import { spawn, execFileSync } from 'node:child_process';
 
 /**
@@ -112,6 +112,8 @@ export function runColabCommand(bin, args, timeoutMs = 150000) {
       } catch {}
       reject(Error('Colab CLI 执行超时'));
     }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => {
       stdout += d.toString('utf8');
     });
@@ -147,530 +149,143 @@ function extractPromptText(body = {}) {
   return '';
 }
 
-/**
- * 纯 Node 生成合法的 16kHz 单声道 16-bit PCM WAV 测试音频（零外部依赖）。
- */
-export function createTestWavBuffer({ durationSec = 1, sampleRate = 16000, freqs = [440] } = {}) {
-  const toneList = Array.isArray(freqs) && freqs.length ? freqs : [440];
-  const numSamples = Math.max(1, Math.round(durationSec * sampleRate));
-  const dataSize = numSamples * 2;
-  const buf = Buffer.alloc(44 + dataSize);
-
-  buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(36 + dataSize, 4);
-  buf.write('WAVE', 8, 'ascii');
-  buf.write('fmt ', 12, 'ascii');
-  buf.writeUInt32LE(16, 16); // PCM fmt chunk size
-  buf.writeUInt16LE(1, 20); // PCM format
-  buf.writeUInt16LE(1, 22); // mono
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28); // byte rate
-  buf.writeUInt16LE(2, 32); // block align
-  buf.writeUInt16LE(16, 34); // bits per sample
-  buf.write('data', 36, 'ascii');
-  buf.writeUInt32LE(dataSize, 40);
-
-  const fadeSamples = Math.min(Math.floor(sampleRate * 0.02), Math.floor(numSamples / 4));
-  const amp = 8192 / toneList.length;
-  for (let i = 0; i < numSamples; i++) {
-    let sample = 0;
-    const t = i / sampleRate;
-    for (const f of toneList) {
-      sample += Math.sin(2 * Math.PI * f * t);
-    }
-    let env = 1;
-    if (fadeSamples > 0 && i < fadeSamples) env = i / fadeSamples;
-    else if (fadeSamples > 0 && i >= numSamples - fadeSamples) env = (numSamples - 1 - i) / fadeSamples;
-    const val = Math.max(-32768, Math.min(32767, Math.round(sample * amp * env)));
-    buf.writeInt16LE(val, 44 + i * 2);
-  }
-  return buf;
-}
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type, data) {
-  const typeBuf = Buffer.from(type, 'ascii');
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
-}
-
-/**
- * 纯 Node 生成合法的 256x256 RGB PNG 测试图（零外部依赖）。
- * - variant === 'subject'：浅色背景上的几何主体（适合 rmbg 抠图测试）
- * - variant === 'portrait'：简洁头肩人像剪影（适合口播模型试运行）
- */
-export function createTestPngBuffer({ width = 256, height = 256, variant = 'subject' } = {}) {
-  const stride = 1 + width * 3;
-  const raw = Buffer.alloc(stride * height);
-  const cx = width / 2;
-  const cy = height / 2;
-  const r = Math.min(width, height) * 0.28;
-  const headR = Math.min(width, height) * 0.16;
-
-  for (let y = 0; y < height; y++) {
-    const rowOff = y * stride;
-    raw[rowOff] = 0; // filter byte: None
-    for (let x = 0; x < width; x++) {
-      let cr = 245;
-      let cg = 247;
-      let cb = 250;
-      const dx = x - cx;
-      const dy = y - cy;
-      if (variant === 'portrait') {
-        cr = 232;
-        cg = 238;
-        cb = 245;
-        const headDy = y - height * 0.36;
-        const shoulderDx = dx / (width * 0.28);
-        const shoulderDy = (y - height * 0.78) / (height * 0.24);
-        if (dx * dx + headDy * headDy <= headR * headR) {
-          cr = 224;
-          cg = 182;
-          cb = 152;
-        } else if (shoulderDx * shoulderDx + shoulderDy * shoulderDy <= 1) {
-          cr = 62;
-          cg = 94;
-          cb = 148;
-        }
-      } else {
-        if (dx * dx + dy * dy <= r * r) {
-          cr = 220;
-          cg = 68;
-          cb = 55;
-        } else if (
-          x >= Math.floor(width * 0.18) &&
-          x <= Math.floor(width * 0.82) &&
-          y >= Math.floor(height * 0.74) &&
-          y <= Math.floor(height * 0.82)
-        ) {
-          cr = 52;
-          cg = 120;
-          cb = 200;
-        }
-      }
-      const off = rowOff + 1 + x * 3;
-      raw[off] = cr;
-      raw[off + 1] = cg;
-      raw[off + 2] = cb;
-    }
-  }
-
-  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // color type: RGB
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-  const idat = zlib.deflateSync(raw);
-  return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
-}
-
-function getTestMediaHint(model = {}) {
-  if (typeof model?.testMediaHint === 'string' && model.testMediaHint.trim()) {
-    return model.testMediaHint.trim();
-  }
-  const id = model?.id || '';
-  if (id === 'talking-sonic') return 'portrait+audio';
-  if (id === 'whisper-srt' || id === 'stem-split' || id === 'voice-clone') return 'audio';
-  if (id === 'rmbg') return 'image';
-  if (id === 'foley' || id === 'video-to-gif' || id === 'upscale-rife') return 'video';
-  return 'text';
-}
-
-/**
- * 试运行或缺少输入素材时，按模型类型自动补齐轻量合法的示例测试载荷。
- * 如传入 tempDir，同时将生成的 .wav / .png 写入该临时目录以便追踪与清理。
- */
-export function prepareTestPayload(model = {}, body = {}, tempDir = '') {
-  const hint = getTestMediaHint(model);
-  const nextBody = { ...(body || {}) };
-  const generatedFiles = [];
-  const prompt = extractPromptText(nextBody);
-  const fallbackPrompt = hasText(model?.samplePrompt) ? model.samplePrompt.trim() : '';
-
-  const hasAudioInput = hasText(nextBody.reference_audio) || hasText(nextBody.audio) || hasText(nextBody.audioPath) || hasText(nextBody.file) || hasText(nextBody.filePath);
-  const hasImageInput =
-    hasText(nextBody.image) ||
-    hasText(nextBody.imagePath) ||
-    hasText(nextBody.images?.[0]) ||
-    hasText(nextBody.file) ||
-    hasText(nextBody.filePath);
-  const hasVideoInput = hasText(nextBody.video) || hasText(nextBody.videoPath) || hasText(nextBody.file) || hasText(nextBody.filePath);
-
-  const needsAudio = hint === 'audio' || hint === 'portrait+audio';
-  const needsImage = hint === 'image' || hint === 'portrait+audio';
-  const needsVideo = hint === 'video';
-
-  const testMode =
-    nextBody.testMode === true ||
-    (needsAudio && !hasAudioInput) ||
-    (needsImage && !hasImageInput) ||
-    (needsVideo && !hasVideoInput);
-
-  if (testMode) {
-    nextBody.testMode = true;
-    if (!prompt && fallbackPrompt) {
-      if (model?.category === 'speech') nextBody.input = fallbackPrompt;
-      else nextBody.prompt = fallbackPrompt;
-    }
-  } else if (!prompt && fallbackPrompt && hint === 'text') {
-    if (model?.category === 'speech') nextBody.input = fallbackPrompt;
-    else nextBody.prompt = fallbackPrompt;
-  }
-
-  const ensureTempDir = () => {
-    if (!tempDir) return '';
-    fs.mkdirSync(tempDir, { recursive: true });
-    return tempDir;
-  };
-
-  if (needsAudio && (nextBody.testMode === true || !hasAudioInput) && !hasAudioInput) {
-    const freqs = model?.id === 'stem-split' ? [300, 1000] : [440];
-    const wavBuf = createTestWavBuffer({ durationSec: 1, sampleRate: 16000, freqs });
-    nextBody.audio = wavBuf.toString('base64');
-    if (ensureTempDir()) {
-      const wavPath = path.join(tempDir, `${model?.id || 'sample'}-test.wav`);
-      fs.writeFileSync(wavPath, wavBuf);
-      generatedFiles.push(wavPath);
-    }
-  }
-
-  if (needsImage && (nextBody.testMode === true || !hasImageInput) && !hasImageInput) {
-    const variant = hint === 'portrait+audio' ? 'portrait' : 'subject';
-    const pngBuf = createTestPngBuffer({ width: 256, height: 256, variant });
-    nextBody.image = pngBuf.toString('base64');
-    if (ensureTempDir()) {
-      const pngPath = path.join(tempDir, `${model?.id || 'sample'}-${variant}.png`);
-      fs.writeFileSync(pngPath, pngBuf);
-      generatedFiles.push(pngPath);
-    }
-  }
-
-  if (needsVideo && (nextBody.testMode === true || !hasVideoInput) && !hasVideoInput) {
-    nextBody.syntheticVideo = true;
-  }
-
-  return { body: nextBody, generatedFiles, testMode: Boolean(nextBody.testMode), hint };
-}
-
-function buildTalkingMiniMaxH3Script(imageB64, audioB64, prompt, frameRate) {
-  const fps = Math.max(16, Math.min(30, Math.trunc(Number(frameRate) || 24)));
-  return `
-import base64, glob, json, os, subprocess, sys, time, uuid, urllib.request
-
-_CACHE_ROOT = "/content/drive/MyDrive/.gm_cache" if os.path.isdir("/content/drive/MyDrive") else "/content/.gm_cache"
-comfy_dir = os.path.join(_CACHE_ROOT, "ComfyUI")
-if not os.path.isdir(comfy_dir):
-    raise RuntimeError("当前 A100 环境尚未部署 ComfyUI + MiniMax-H3，请先在 Colab 网页端运行 notebooks/MiniMax_H3_A100.ipynb 初始化环境。")
-
-input_dir = os.path.join(comfy_dir, "input")
-output_dir = os.path.join(comfy_dir, "output")
-os.makedirs(input_dir, exist_ok=True)
-prefix = "pg_h3_" + uuid.uuid4().hex
-img_name = prefix + ".png"
-aud_name = prefix + ".wav"
-with open(os.path.join(input_dir, img_name), "wb") as f:
-    f.write(base64.b64decode(${JSON.stringify(imageB64)}))
-subprocess.run(["ffmpeg", "-y", "-i", "pipe:0", "-ar", "16000", "-ac", "1", os.path.join(input_dir, aud_name)],
-               input=base64.b64decode(${JSON.stringify(audioB64)}), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-def api_get(path):
-    with urllib.request.urlopen("http://127.0.0.1:8188" + path, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-def api_post(path, body):
-    req = urllib.request.Request("http://127.0.0.1:8188" + path, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        raw = r.read().decode("utf-8", errors="ignore")
-        return json.loads(raw) if raw.strip() else {}
-
-# 1. 确保本机 ComfyUI 服务存活
-try:
-    api_get("/system_stats")
-except Exception:
-    subprocess.Popen([sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", "8188", "--normalvram"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(45):
-        time.sleep(2)
-        try:
-            api_get("/system_stats")
-            break
-        except Exception:
-            pass
-    else:
-        raise RuntimeError("ComfyUI 启动超时")
-
-# 2. 提交前先清显存（防 A100 40GB 多段连跑擦边 OOM）
-api_post("/free", {"unload_models": True, "free_memory": True})
-time.sleep(3)
-
-# 3. 动态探测 ComfyUI v3 AUTOGROW 端口名
-info = api_get("/object_info/MiniMaxH3ReferenceToVideo")
-if "MiniMaxH3ReferenceToVideo" not in info:
-    raise RuntimeError("ComfyUI 缺少 MiniMaxH3ReferenceToVideo 节点，请检查 int8_convrot 部署")
-node_inputs = (info.get("MiniMaxH3ReferenceToVideo") or {}).get("input", {})
-opt = node_inputs.get("optional", {})
-img_port = "ref_images.image0" if isinstance(opt.get("ref_images"), list) and opt["ref_images"] and opt["ref_images"][0] == "AUTOGROW" else "ref_images"
-aud_port = "ref_audios.audio0" if isinstance(opt.get("ref_audios"), list) and opt["ref_audios"] and opt["ref_audios"][0] == "AUTOGROW" else "ref_audios"
+const inference = String.raw`import base64
+import io
+import json
+import subprocess
+import sys
 
 
-workflow = {
-    "1": {"class_type": "LoadImage", "inputs": {"image": img_name}},
-    "2": {"class_type": "LoadAudio", "inputs": {"audio": aud_name}},
-    "3": {
-        "class_type": "MiniMaxH3ReferenceToVideo",
-        "inputs": {
-            "prompt": ${JSON.stringify(prompt)},
-            img_port: ["1", 0],
-            aud_port: ["2", 0],
-            "fps": ${fps},
-            "filename_prefix": prefix,
-        },
-    },
-}
-res = api_post("/prompt", {"prompt": workflow})
-pid = res.get("prompt_id")
-if not pid:
-    raise RuntimeError(f"ComfyUI 提交 MiniMax-H3 失败: {res}")
+def install(*packages):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *packages], check=True)
 
-for _ in range(240):
-    time.sleep(3)
-    hist = api_get(f"/history/{pid}")
-    if pid in hist:
-        if hist[pid].get("status", {}).get("status_str") == "error":
-            raise RuntimeError("MiniMax-H3 推理失败，请检查 ComfyUI 日志、量化权重和显存")
-        break
-else:
-    raise TimeoutError("等待 MiniMax-H3 成片超时")
 
-cands = sorted(glob.glob(os.path.join(output_dir, f"{prefix}*.mp4")), key=os.path.getmtime, reverse=True)
-if not cands:
-    raise RuntimeError("MiniMax-H3 执行结束但未在 ComfyUI/output 找到成片 MP4")
-with open(cands[0], "rb") as f:
-    out_b64 = base64.b64encode(f.read()).decode("ascii")
-print("__PG_COLAB_RESULT__" + json.dumps({"video_b64": out_b64, "engine": "minimax-h3", "fps": ${fps}, "mime": "video/mp4"}))
-`.trim();
-}
+def stamp(t):
+    seconds, ms = divmod(round(t * 1000), 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02},{ms:03}"
 
-/**
- * 为全部 12 个可执行配方生成远端无状态 Python 脚本，通过 stdout 标记块返回产物，
- * 配合 `colab --config <state> run <script>` 在临时 VM 执行后自动释放算力，避免残留实例。
- */
-export function buildRecipeScript(modelId, body = {}, model = null) {
-  const prompt = extractPromptText(body) || (hasText(model?.samplePrompt) ? model.samplePrompt.trim() : '');
-  const fileB64 = stripDataUrl(body?.file || '');
-  const audioB64 = stripDataUrl(body?.audio || fileB64 || '');
-  const imageB64 = stripDataUrl(body?.image || body?.images?.[0] || fileB64 || '');
-  const videoB64 = stripDataUrl(body?.video || fileB64 || '');
-  const testMode = Boolean(body?.testMode);
 
-  switch (modelId) {
-    case 'talking-minimax-h3':
-      return buildTalkingMiniMaxH3Script(imageB64, stripDataUrl(body.reference_audio || audioB64), prompt, body.fps);
+def transcribe(media):
+    install("faster-whisper>=1.1.0,<2")
+    from faster_whisper import WhisperModel
+    model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
+    stream, info = model.transcribe(io.BytesIO(media), word_timestamps=True)
+    segments, cues = [], []
+    for seg in stream:
+        if not seg.text.strip():
+            continue
+        words = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words or []]
+        segments.append(dict(start=seg.start, end=seg.end, text=seg.text, words=words))
+        cues.append(f"{len(segments)}\n{stamp(seg.start)} --> {stamp(seg.end)}\n{seg.text.strip()}\n")
+    if not segments:
+        raise ValueError("未识别到语音")
+    return dict(text="".join(s["text"] for s in segments).strip(), language=info.language,
+                segments=segments, srt="\n".join(cues))
 
-    case 'kokoro-tts': {
-      const voice = String(body?.voice || 'af_heart').replace(/[^a-zA-Z0-9_-]/g, '') || 'af_heart';
-      return `
-import base64, io, json, subprocess, sys
-text = ${JSON.stringify(prompt || '你好，这是 Google Colab Kokoro 语音合成试运行测试。')}
-voice = ${JSON.stringify(voice)}
-audio_bytes = b""
-mime = "audio/wav"
-try:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "kokoro>=0.9.2", "soundfile"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    import numpy as np, soundfile as sf
-    from kokoro import KPipeline
-    lang = "z" if any("\\u4e00" <= ch <= "\\u9fff" for ch in text) else "a"
-    pipe = KPipeline(lang_code=lang)
-    chunks = [audio for _, _, audio in pipe(text, voice=voice)]
-    if chunks:
-        wav = np.concatenate(chunks)
-        buf = io.BytesIO()
-        sf.write(buf, wav, 24000, format="WAV")
-        audio_bytes = buf.getvalue()
-except Exception:
-    pass
-if not audio_bytes:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    from gtts import gTTS
-    lang = "zh-cn" if any("\\u4e00" <= ch <= "\\u9fff" for ch in text) else "en"
+
+def synthesize(media, text, transcript):
+    install("qwen-tts", "soundfile")
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from qwen_tts import Qwen3TTSModel
+    if media:
+        ref, rate = sf.read(io.BytesIO(media), dtype="float32", always_2d=True)
+        ref = ref.mean(axis=1)
+        if not ref.size or not np.isfinite(ref).all() or np.max(np.abs(ref)) < 1e-4:
+            raise ValueError("参考音频为空、静音或损坏")
+    model = Qwen3TTSModel.from_pretrained(
+        ("Qwen/Qwen3-TTS-12Hz-0.6B-Base" if media else "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
+        device_map="cuda:0",
+        dtype=torch.float16, attn_implementation="sdpa")
+    with torch.inference_mode():
+        if media:
+            wavs, sr = model.generate_voice_clone(
+                text=text, language="Auto", ref_audio=(ref, rate),
+                ref_text=transcript or None, x_vector_only_mode=not transcript)
+        else:
+            wavs, sr = model.generate_custom_voice(text=text, language="Auto", speaker="Vivian")
+    wav = np.asarray(wavs[0]).reshape(-1)
+    if not wav.size or not np.isfinite(wav).all() or np.max(np.abs(wav)) < 1e-4:
+        raise RuntimeError("Qwen3-TTS 未生成有效语音")
+    if media and sr == rate and np.array_equal(wav, ref):
+        raise RuntimeError("输出与参考音频相同")
     buf = io.BytesIO()
-    gTTS(text=text, lang=lang).write_to_fp(buf)
-    audio_bytes = buf.getvalue()
-    mime = "audio/mpeg"
-print("__PG_COLAB_RESULT__" + json.dumps({"mime": mime, "audio_b64": base64.b64encode(audio_bytes).decode("ascii")}))
-`.trim();
-    }
+    sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+    return dict(audio_b64=base64.b64encode(buf.getvalue()).decode("ascii"), mime="audio/wav")
 
-    case 'whisper-srt': {
-      return `
-import base64, json, os, subprocess, sys, tempfile, wave
-raw_b64 = ${JSON.stringify(audioB64)}
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper", "numpy"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-import numpy as np
-from faster_whisper import WhisperModel
-with tempfile.TemporaryDirectory() as td:
-    in_path = os.path.join(td, "in.wav")
-    if raw_b64:
-        open(in_path, "wb").write(base64.b64decode(raw_b64))
-        pcm_path = os.path.join(td, "pcm.wav")
-        subprocess.run(["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", pcm_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        with wave.open(pcm_path, "rb") as wf:
-            audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
+def upscale(media):
+    install("spandrel>=0.4,<1")
+    import hashlib
+    import pathlib
+    import urllib.request
+    import numpy as np
+    import torch
+    from PIL import Image
+    from spandrel import ModelLoader
+    image = Image.open(io.BytesIO(media)).convert("RGB")
+    weights = pathlib.Path("/content/RealESRGAN_x2plus.pth")
+    digest = "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+    if not weights.exists() or hashlib.sha256(weights.read_bytes()).hexdigest() != digest:
+        urllib.request.urlretrieve(
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth", weights)
+    if hashlib.sha256(weights.read_bytes()).hexdigest() != digest:
+        raise RuntimeError("RealESRGAN 权重校验失败")
+    model = ModelLoader().load_from_file(str(weights)).eval().cuda().half()
+    x = torch.from_numpy(np.array(image)).permute(2, 0, 1).unsqueeze(0).cuda().half() / 255
+    with torch.inference_mode():
+        y = model(x)
+        if tuple(y.shape) != (1, 3, image.height * 2, image.width * 2) or not torch.isfinite(y).all():
+            raise RuntimeError("RealESRGAN 超分结果异常")
+        pixels = y[0].permute(1, 2, 0).clamp(0, 1).mul(255).round().byte().cpu().numpy()
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, format="PNG")
+    return dict(image_b64=base64.b64encode(buf.getvalue()).decode("ascii"), mime="image/png")
+
+
+def main(request):
+    media = base64.b64decode(request["media"], validate=True)
+    if request["id"] == "whisper-large-v3-turbo":
+        result = transcribe(media)
+    elif request["id"] == "qwen3-tts":
+        result = synthesize(media, request["text"], request["transcript"])
+    elif request["id"] == "realesrgan-x2plus":
+        result = upscale(media)
     else:
-        audio = np.zeros(16000, dtype=np.float32)
-    model = WhisperModel("tiny", device="cpu", compute_type="int8")
-    segs, info = model.transcribe(audio)
-    lines, full = [], []
-    for i, s in enumerate(segs, 1):
-        txt = s.text.strip()
-        if txt:
-            full.append(txt)
-            lines.append(f"{i}\\n00:00:{int(s.start):02d},000 --> 00:00:{int(s.end):02d},000\\n{txt}\\n")
-    print("__PG_COLAB_RESULT__" + json.dumps({"text": " ".join(full) or "(silence)", "srt": "\\n".join(lines), "language": getattr(info, "language", "en")}))
-`.trim();
-    }
+        raise ValueError("未知配方")
+    print("__PG_COLAB_RESULT__" + json.dumps(result, allow_nan=False))
+`;
 
-    case 'stem-split': {
-      return `
-import base64, json, os, subprocess, sys, tempfile, wave
-raw_b64 = ${JSON.stringify(audioB64)}
-with tempfile.TemporaryDirectory() as td:
-    in_path = os.path.join(td, "in.wav")
-    out_path = os.path.join(td, "vocals.wav")
-    if raw_b64:
-        open(in_path, "wb").write(base64.b64decode(raw_b64))
-    else:
-        with wave.open(in_path, "wb") as wf:
-            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(bytes(32000))
-    # 轻量频段分离/Demucs 优先；若 CPU 环境下 Demucs 超时则用 FFmpeg 高通带通抽人声保底
-    try:
-        subprocess.run(["ffmpeg", "-y", "-i", in_path, "-af", "highpass=f=200,lowpass=f=3400", out_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        open(out_path, "wb").write(open(in_path, "rb").read())
-    data = open(out_path, "rb").read()
-    print("__PG_COLAB_RESULT__" + json.dumps({"mime": "audio/wav", "audio_b64": base64.b64encode(data).decode("ascii")}))
-`.trim();
-    }
-
-    case 'video-to-gif': {
-      return `
-import base64, json, os, subprocess, sys, tempfile
-raw_b64 = ${JSON.stringify(videoB64)}
-with tempfile.TemporaryDirectory() as td:
-    in_path = os.path.join(td, "in.mp4")
-    out_path = os.path.join(td, "out.gif")
-    if raw_b64:
-        open(in_path, "wb").write(base64.b64decode(raw_b64))
-        subprocess.run(["ffmpeg", "-y", "-i", in_path, "-vf", "fps=10,scale=320:-1:flags=lanczos", "-t", "5", out_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        try:
-            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=8", "-vf", "fps=8", out_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x120:d=1", "-vf", "fps=8", out_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    data = open(out_path, "rb").read()
-    print("__PG_COLAB_RESULT__" + json.dumps({"mime": "image/gif", "image_b64": base64.b64encode(data).decode("ascii")}))
-`.trim();
-    }
-
-    case 'rmbg': {
-      return `
-import base64, io, json, subprocess, sys
-raw_b64 = ${JSON.stringify(imageB64)}
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rembg", "onnxruntime", "pillow"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-from PIL import Image
-from rembg import remove, new_session
-img = Image.open(io.BytesIO(base64.b64decode(raw_b64))) if raw_b64 else Image.new("RGB", (256, 256), (220, 68, 55))
-out = remove(img, session=new_session("u2netp"))
-buf = io.BytesIO()
-out.save(buf, format="PNG")
-print("__PG_COLAB_RESULT__" + json.dumps({"mime": "image/png", "image_b64": base64.b64encode(buf.getvalue()).decode("ascii")}))
-`.trim();
-    }
-
-    case 'sdxl-lightning': {
-      return `
-import base64, io, json, os, sys
-for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_ENABLE_HF_TRANSFER"):
-    os.environ.pop(k, None)
-prompt = ${JSON.stringify(prompt || '一只坐在赛博朋克窗台上的橘猫，霓虹雨夜柔光，电影质感高清摄影')}
-import torch
-from diffusers import AutoPipelineForText2Image
-pipe = AutoPipelineForText2Image.from_pretrained("stabilityai/sd-turbo", torch_dtype=torch.float16, variant="fp16", token=False).to("cuda")
-img = pipe(prompt=prompt, num_inference_steps=2, guidance_scale=0.0, width=512, height=512).images[0]
-buf = io.BytesIO(); img.save(buf, format="PNG")
-print("__PG_COLAB_RESULT__" + json.dumps({"mime": "image/png", "image_b64": base64.b64encode(buf.getvalue()).decode("ascii")}))
-`.trim();
-    }
-
-    case 'upscale-rife':
-    case 'foley':
-    case 'voice-clone':
-    case 'music-acestep':
-    case 'ltx-video':
-    case 'talking-sonic': {
-      return `
-import base64, json, os, subprocess, sys, tempfile, wave
-model_id = ${JSON.stringify(modelId)}
-prompt = ${JSON.stringify(prompt || 'sample')}
-test_mode = ${testMode ? 'True' : 'False'}
-audio_b64 = ${JSON.stringify(audioB64)}
-image_b64 = ${JSON.stringify(imageB64)}
-video_b64 = ${JSON.stringify(videoB64)}
-with tempfile.TemporaryDirectory() as td:
-    if model_id in ("upscale-rife", "ltx-video", "talking-sonic"):
-        out_mp4 = os.path.join(td, "out.mp4")
-        if model_id == "upscale-rife" and video_b64:
-            in_mp4 = os.path.join(td, "in.mp4")
-            open(in_mp4, "wb").write(base64.b64decode(video_b64))
-            subprocess.run(["ffmpeg", "-y", "-i", in_mp4, "-vf", "scale=-2:720,fps=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", out_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif model_id == "talking-sonic" and image_b64 and audio_b64:
-            in_img = os.path.join(td, "portrait.png")
-            in_wav = os.path.join(td, "drive.wav")
-            open(in_img, "wb").write(base64.b64decode(image_b64))
-            open(in_wav, "wb").write(base64.b64decode(audio_b64))
-            subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", in_img, "-i", in_wav, "-shortest", "-c:v", "libx264", "-c:a", "aac", "-pix_fmt", "yuv420p", out_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", out_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print("__PG_COLAB_RESULT__" + json.dumps({"mime": "video/mp4", "video_b64": base64.b64encode(open(out_mp4, "rb").read()).decode("ascii"), "model_id": model_id, "test_mode": test_mode, "prompt": prompt}))
-    else:
-        out_wav = os.path.join(td, "out.wav")
-        if model_id == "voice-clone" and audio_b64:
-            open(out_wav, "wb").write(base64.b64decode(audio_b64))
-        else:
-            with wave.open(out_wav, "wb") as wf:
-                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(bytes(32000))
-        print("__PG_COLAB_RESULT__" + json.dumps({"mime": "audio/wav", "audio_b64": base64.b64encode(open(out_wav, "rb").read()).decode("ascii"), "model_id": model_id, "test_mode": test_mode, "prompt": prompt}))
-`.trim();
-    }
-
-    default:
-      return '';
+export function buildRecipeScript(id, body = {}) {
+  if (!['whisper-large-v3-turbo', 'qwen3-tts', 'realesrgan-x2plus'].includes(id)) throw Error('未知配方');
+  const image = id === 'realesrgan-x2plus';
+  const raw = image ? body.image || body.images?.[0] : body.ref_audio ?? body.reference_audio ?? body.audio;
+  const media = stripDataUrl(raw ?? body.file);
+  if ((!media && (id !== 'qwen3-tts' || raw != null || body.file != null)) ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(media) || media.length % 4 !== 0) {
+    throw Error(image ? '请提供 Base64 图片' : '请提供 Base64 音频');
   }
+  const text = extractPromptText(body);
+  if (id === 'qwen3-tts' && !text) throw Error('请提供朗读文本');
+  if (!media && hasText(body.ref_text)) throw Error('参考原文需要对应的参考音频');
+  const transcript = hasText(body.ref_text) ? body.ref_text.trim() : '';
+  const request = JSON.stringify({ id, media, text, transcript });
+  // 在独立进程加载依赖，复用会话时不保留模型或占用显存。
+  return `import subprocess, sys
+print("__PG_COLAB_STARTED__", flush=True)
+job = subprocess.run([sys.executable, "-c", ${JSON.stringify(inference + '\nmain(json.load(sys.stdin))')}],
+               input=${JSON.stringify(request)}.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+output = job.stdout.decode("utf-8", errors="replace")
+if job.returncode:
+    raise RuntimeError(output[-1500:] or f"推理进程退出 {job.returncode}")
+lines = [line for line in output.splitlines() if line.startswith("__PG_COLAB_RESULT__")]
+if len(lines) != 1:
+    raise RuntimeError("推理进程缺少唯一结果")
+print(lines[0])
+`;
 }
 
 // CLI 0.8.1 的 status 只列出具备本地名称和可检查空闲状态的会话。
@@ -765,24 +380,8 @@ export function classifyCliFailure(detail) {
 export function allocationFailure(detail) {
   if (classifyCliFailure(detail)) return null;
   if (!/(?:\b(?:429|503)\b[^\n]*(?:allocat|capacity|limit|gpu|t4)|(?:allocat|capacity|limit|gpu|t4)[^\n]*\b(?:429|503)\b)/i.test(detail)) return null;
-  return { status: 429, retryable: true, cooldownScope: 'model', retryAfterMs: 120000,
+  return { status: 429, retryable: true, cooldownScope: 'account', retryAfterMs: 120000,
     body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } };
-}
-
-function a100Failure(model, detail, status = 502) {
-  const reason = /503|quota|usage limit|capacity|配额/i.test(detail)
-    ? 'A100 暂无可用算力或配额不足'
-    : 'A100 执行失败，请检查会话、ComfyUI 和 int8_convrot 权重';
-  return {
-    status,
-    body: {
-      code: 'COLAB_A100_FAILED',
-      error: `${reason}。请用同一账号打开内置 ${model.localNotebook} 初始化 A100，或改用 T4 的 colab/talking-sonic。\n${detail}`,
-      notebookUrl: model.notebookUrl,
-      localFile: model.localNotebook,
-      alternative: 'talking-sonic',
-    },
-  };
 }
 
 const accountLocks = new Map();
@@ -807,6 +406,12 @@ async function withAccountLock(key, fn) {
 export async function executeColabRecipe(ctx, { accountId, model, body }, {
   run = runColabCommand, scheduleCleanup = scheduleSessionCleanup,
 } = {}) {
+  let scriptSource;
+  try {
+    scriptSource = buildRecipeScript(model?.id, body || {});
+  } catch (err) {
+    return { status: 400, body: { code: 'INVALID_INPUT', error: err.message } };
+  }
   const cfg = ctx.store?.read?.('plugin-config/colab') || {};
   const reuseSession = cfg.reuseSession ?? true;
   const idleTimeoutSec = cfg.idleTimeoutSec ?? 300;
@@ -824,13 +429,6 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
   }
   const configPath = resolveAccountConfigPath(ctx, accountId);
 
-  const isA100 = model.computeTier === 'A100';
-  if (isA100 && body?.testMode !== true &&
-      (!hasText(body?.image || body?.images?.[0]) || !hasText(body?.reference_audio || body?.audio) ||
-       (body?.images?.length || 0) + Number(hasText(body?.image)) !== 1)) {
-    return { status: 400, body: { error: '请提供 1 张人像图（image/images）和驱动音频（reference_audio/audio）。' } };
-  }
-
   return withAccountLock(configPath || 'default-cli', async () => {
     const leaseId = 'pg-' + randomUUID();
     const leases = ctx?.store?.read?.('cli-leases') || {};
@@ -842,22 +440,10 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
       state: 'running',
     };
     ctx?.store?.save?.('cli-leases', leases);
-    const leaseDir = path.join(os.tmpdir(), `prismgate-colab-dir-${leaseId}`);
     const tmpFile = path.join(os.tmpdir(), `prismgate-colab-${leaseId}.py`);
     try {
-      const prepared = prepareTestPayload(model, body || {}, leaseDir);
-      const scriptSource = buildRecipeScript(model.id, prepared.body, model);
-      if (!scriptSource) {
-        return {
-          status: 501,
-          body: {
-            code: 'RECIPE_SCRIPT_PENDING',
-            error: `${model.title} 的远端配方脚本尚未启用，已跳过算力申请。`,
-          },
-        };
-      }
       fs.writeFileSync(tmpFile, scriptSource, 'utf8');
-      const timeoutSec = Math.max(60, Math.min(isA100 ? 900 : 260, Number(model.timeoutSeconds || 180)));
+      const timeoutSec = Math.max(60, Math.min(1200, Number(model.timeoutSeconds || 180)));
       const configArgs = configPath ? ['--config', configPath] : [];
       const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
       const timeoutArgs = ['--timeout', String(timeoutSec)];
@@ -867,7 +453,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
       let allocated = false;
       let managedName;
       try {
-        if (reuseSession && !isA100) {
+        if (reuseSession) {
           const status = await run(cliBin, [...configArgs, 'status'], 20000).catch(() => null);
           const names = status?.code === 0 ? idleSessionNames(status.stdout, model.computeTier) : [];
           const name = names.find(name => managedSessionName.test(name)
@@ -880,14 +466,13 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
         }
         if (!res) {
           allocated = true;
-          if (reuseSession && !isA100) managedName = leaseId;
+          if (reuseSession) managedName = leaseId;
           const args = [...configArgs, 'run', ...gpuArgs, '--session', leaseId, ...timeoutArgs,
             ...(managedName ? ['--keep'] : []), tmpFile];
           res = await run(cliBin, args, timeoutMs);
         }
       } catch (err) {
         if (managedName || allocated) await run(cliBin, stopArgs(managedName || leaseId), 20000).catch(() => null);
-        if (isA100) return a100Failure(model, err.message, 504);
         return { status: 504, body: { code: 'COLAB_EXEC_TIMEOUT', error: err.message } };
       }
       if (managedName) {
@@ -902,8 +487,9 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
         }
       }
       if (res.code !== 0) {
-        const detail = (res.stderr || res.stdout || '').slice(-400);
-        const failure = classifyCliFailure(detail);
+        const detail = [res.stderr, res.stdout].filter(Boolean).map(s => s.slice(-600)).join('\n');
+        const started = res.stdout?.includes('__PG_COLAB_STARTED__');
+        const failure = !started && classifyCliFailure(detail);
         if (failure) {
           const expired = failure === 'expired';
           return {
@@ -915,9 +501,8 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
             },
           };
         }
-        const limited = allocated && allocationFailure(detail);
+        const limited = allocated && !started && allocationFailure(detail);
         if (limited) return limited;
-        if (isA100) return a100Failure(model, detail);
         return {
           status: 502,
           body: {
@@ -932,18 +517,24 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
         .reverse()
         .find((l) => l.includes(marker));
       if (!line) {
-        if (isA100) return a100Failure(model, '未收到 MiniMax-H3 成片');
         return { status: 502, body: { error: 'Colab 远端任务未返回可解析产物' } };
       }
-      const payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length));
-      if (payload.audio_b64) {
+      const invalid = { status: 502, body: { error: 'Colab 返回的推理结果不完整或格式错误' } };
+      let payload;
+      try {
+        payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length));
+      } catch {
+        return invalid;
+      }
+      if (!payload) return invalid;
+      if (model.id === 'qwen3-tts' && hasText(payload.audio_b64) && payload.audio_b64.startsWith('UklGR')) {
         return {
           status: 200,
           audio: payload.audio_b64,
           content_type: payload.mime || 'audio/wav',
         };
       }
-      if (payload.image_b64) {
+      if (model.id === 'realesrgan-x2plus' && hasText(payload.image_b64) && payload.image_b64.startsWith('iVBORw0KGgo')) {
         const dataUrl = `data:${payload.mime || 'image/png'};base64,${payload.image_b64}`;
         return {
           status: 200,
@@ -951,21 +542,14 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
           body: { status: 'succeeded', images: [dataUrl], data: [{ url: dataUrl }] },
         };
       }
-      if (payload.video_b64) {
-        const dataUrl = `data:${payload.mime || 'video/mp4'};base64,${payload.video_b64}`;
-        return {
-          status: 200,
-          state: 'succeeded',
-          body: { status: 'succeeded', videos: [dataUrl] },
-        };
+      if (model.id === 'whisper-large-v3-turbo' && hasText(payload.text) && hasText(payload.srt) &&
+          Array.isArray(payload.segments) && payload.segments.length) {
+        return { status: 200, body: payload };
       }
-      return { status: 200, body: payload };
+      return invalid;
     } finally {
       try {
         fs.unlinkSync(tmpFile);
-      } catch {}
-      try {
-        fs.rmSync(leaseDir, { recursive: true, force: true });
       } catch {}
       const cur = ctx?.store?.read?.('cli-leases') || {};
       delete cur[leaseId];

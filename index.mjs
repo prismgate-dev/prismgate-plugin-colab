@@ -19,9 +19,7 @@ export function planCompute(modelId, state = {}) {
   if (!model) return { action: 'unsupported' };
   const { computeTier: accelerator, timeoutSeconds } = model;
   const plan = { accelerator, timeoutSeconds };
-  const fallback = model.notebookUrl
-    ? { action: 'open_notebook', notebookUrl: model.notebookUrl, alternative: 'talking-sonic' }
-    : { action: 'wait_capacity' };
+  const fallback = { action: 'wait_capacity' };
   if (!state.accountId) return { ...plan, action: 'select_account' };
   if (state.cliAccountId !== state.accountId) return { ...plan, action: 'bind_cli' };
   if (state.submissionUnknown) return { ...plan, action: 'reconcile' };
@@ -49,7 +47,6 @@ function offlineResponse(modelId) {
     body: {
       code: 'CLI_RUNTIME_UNBOUND',
       error: model.title + ' 需要 ' + model.computeTier + ' 运行时，尚未绑定 CLI，未申请机器。',
-      ...(model.notebookUrl && { notebookUrl: model.notebookUrl, alternative: 'talking-sonic' }),
     },
   };
 }
@@ -194,7 +191,6 @@ export default ({ webProvider }) => {
         if (!candidate?.computePlan.cliBinaryFound) return offlineResponse(modelId);
         return { status: 403, body: {
           code: 'ACCOUNT_MODEL_UNAUTHORIZED', error: candidate?.unavailableMessage || '当前账号无权运行该配方',
-          ...(model.notebookUrl && { notebookUrl: model.notebookUrl, alternative: 'talking-sonic' }),
         } };
       }
       return base.execute(ctx, { ...req, accountId: candidate.accountId, model: modelId });

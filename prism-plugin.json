@@ -1,15 +1,15 @@
 {
   "id": "colab",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "protocolVersion": 1,
   "name": "Google Colab",
   "family": "Google",
   "service": "colab",
-  "summary": "用 Google Colab 的远程 CPU / T4 算力运行开源音视频与图像配方，实时查看计算单元余额与在途实例。",
+  "summary": "在 Colab CPU 上用 Whisper 生成字幕，在 T4 上用 Qwen3-TTS 合成语音或克隆声音、用 RealESRGAN 将图片放大两倍。",
   "riskNote": "消耗计算单元",
   "notices": [
     "可申请的 GPU 规格不保证随时有库存，短时高频连续分配 T4 可能触发 Colab 后端 HTTP 503 限流。",
-    "连接后按小时扣除计算单元（CU）。插件临时申请的会话会尝试自动释放，网页手动连接的 A100 请用完后手动断开。",
+    "GPU 连接后按小时扣除计算单元（CU）。插件临时申请的会话会尝试自动释放，网页手动连接的 A100 请用完后手动断开。",
     "MiniMax-H3 仅提供 A100 Notebook 引导，请在 Colab 网页端手动运行。"
   ],
   "permissions": {
@@ -52,10 +52,8 @@
   "adapter": "colab",
   "capabilities": [
     "image",
-    "video",
-    "audio",
     "speech",
-    "music"
+    "audio"
   ],
   "configSchema": [
     {
