@@ -190,27 +190,43 @@ export default ({ webProvider }) => {
       const accounts = await base.accounts(ctx, 'accounts');
       const rows = await base.models(ctx, { ...args, force: true });
       const cli = Boolean(resolveColabCli(ctx));
-      const standalone = !accounts.length && !args.accountId && !ctx.store.read('stopped') &&
+      const requested = typeof args.accountId === 'string' && args.accountId ? args.accountId : '';
+      const standalone = !accounts.length && !requested && !ctx.store.read('stopped') &&
         Boolean(resolveAccountConfigPath(ctx));
       return COLAB_MODELS.map(model => {
         const row = rows.find(item => item.id === model.id);
-        const accountId = row?.accountIds?.find(id => resolveAccountConfigPath(ctx, id)) || row?.accountId;
-        const planAccount = accountId || row?.accountOptions?.[0]?.accountId;
-        const bound = standalone || Boolean(planAccount && resolveAccountConfigPath(ctx, planAccount));
+        const eligible = Array.isArray(row?.accountIds) ? row.accountIds : [];
+        const scoped = requested ? eligible.filter(id => id === requested) : eligible;
+        const boundIds = scoped.filter(id => resolveAccountConfigPath(ctx, id));
+        const accountId = standalone ? undefined : boundIds[0];
+        const planAccount = requested || accountId;
+        const requestedBound = Boolean(requested && resolveAccountConfigPath(ctx, requested));
+        const bound = standalone || (requested ? requestedBound : Boolean(accountId));
+        let reason;
+        if (!cli) reason = '未安装 Google Colab CLI';
+        else if (requested && !eligible.includes(requested)) {
+          reason = row?.unavailableMessage || '当前账号无权运行该配方';
+        } else if (requested && !requestedBound) {
+          reason = '该账号尚未绑定有效的 Google Colab CLI 配置，未执行。请先为该账号绑定 CLI，不会改用其他账号或默认配置。';
+        } else if (!accountId && !standalone) {
+          reason = scoped.some(id => !resolveAccountConfigPath(ctx, id))
+            ? '可用账号尚未绑定有效的 Google Colab CLI 配置，未执行。请先为对应账号绑定 CLI。'
+            : (row?.unavailableMessage || '暂无可用的 Colab 账号');
+        }
         const offline = !cli || (!accountId && !standalone);
-        const reason = row?.unavailableMessage || (!cli ? '未安装 Google Colab CLI' : '暂无可用的 Colab 账号');
         return decorateRecipe({
           ...(row || model),
           offline,
           accountId: offline ? undefined : accountId,
-          accountIds: offline ? [] : row?.accountIds || [],
-          ...(offline && { eligibleAccountCount: 0, unavailableReason: reason, unavailableMessage: reason }),
+          accountIds: offline ? [] : boundIds,
+          eligibleAccountCount: offline ? 0 : (standalone ? row?.eligibleAccountCount : boundIds.length),
+          ...(offline && { unavailableReason: reason, unavailableMessage: reason }),
           ...(offline && { offlineGuide: recipeOfflineGuide(model, reason) }),
           computePlan: {
             ...planCompute(model.id, {
               accountId: planAccount,
               cliAccountId: bound ? planAccount : undefined,
-              eligible: Boolean(accountId || standalone),
+              eligible: Boolean((requested ? eligible.includes(requested) : accountId) || standalone),
             }),
             cliBinaryFound: cli,
             cliConfigBound: bound,
@@ -237,18 +253,31 @@ export default ({ webProvider }) => {
       const model = COLAB_MODELS.find(m => m.id === modelId);
       if (!model) return offlineResponse(modelId);
       const accounts = await base.accounts(ctx, 'accounts');
-      if (!accounts.length && !req.accountId && !ctx.store.read('stopped')) {
+      const requested = typeof req.accountId === 'string' && req.accountId ? req.accountId : '';
+      if (requested && !resolveAccountConfigPath(ctx, requested)) {
+        return { status: 403, body: {
+          code: 'CLI_ACCOUNT_UNBOUND',
+          error: '该账号尚未绑定有效的 Google Colab CLI 配置，未执行。请先为该账号绑定 CLI，不会改用其他账号或默认配置。',
+        } };
+      }
+      if (!accounts.length && !requested && !ctx.store.read('stopped')) {
         return submit(() => executeColabRecipe(ctx, { model, body: req.body || {} }));
       }
-      const rows = await this.models(ctx, { accountId: req.accountId });
+      const rows = await this.models(ctx, requested ? { accountId: requested } : {});
       const candidate = rows.find(row => row.id === modelId);
-      if (!candidate?.accountId) {
-        if (!candidate?.computePlan.cliBinaryFound) return offlineResponse(modelId);
+      if (!candidate?.accountId || (requested && candidate.accountId !== requested)) {
+        if (!candidate?.computePlan?.cliBinaryFound) return offlineResponse(modelId);
+        if (candidate?.computePlan?.cliConfigBound === false || candidate?.computePlan?.action === 'bind_cli') {
+          return { status: 403, body: {
+            code: 'CLI_ACCOUNT_UNBOUND',
+            error: candidate?.unavailableMessage || '可用账号尚未绑定有效的 Google Colab CLI 配置，未执行。',
+          } };
+        }
         return { status: 403, body: {
           code: 'ACCOUNT_MODEL_UNAUTHORIZED', error: candidate?.unavailableMessage || '当前账号无权运行该配方',
         } };
       }
-      return submit(() => base.execute(ctx, { ...req, accountId: candidate.accountId, model: modelId }));
+      return submit(() => base.execute(ctx, { ...req, accountId: requested || candidate.accountId, model: modelId }));
     },
   };
 };

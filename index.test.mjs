@@ -12,7 +12,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { planCompute } from './index.mjs';
-import { allocationFailure, classifyCliFailure, executeColabRecipe } from './runner.mjs';
+import { allocationFailure, classifyCliFailure, executeColabRecipe, resolveAccountConfigPath } from './runner.mjs';
+
+function memoryStore(rows = new Map()) {
+  return {
+    rows,
+    read: key => structuredClone(rows.get(key)),
+    save: (key, value) => rows.set(key, structuredClone(value)),
+  };
+}
+
+function writeConfig(dir, name) {
+  const file = join(dir, name);
+  writeFileSync(file, '{}');
+  return file;
+}
 
 test('按账号独立判断 CPU 和 T4，清单优先于套餐', async () => {
   for (const [accountInfo, t4] of [
@@ -142,7 +156,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   assert.equal(recipes.find(r => r.id === 'whisper-large-v3-turbo').category, 'transcribe');
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio', 'transcribe']);
-  assert.equal(manifest.version, '1.3.3');
+  assert.equal(manifest.version, '1.3.4');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -229,7 +243,7 @@ test('同账号 CPU 与 T4 并行，同类串行，后台 CLI 使用十分钟超
     return { code: 0, stdout: '' };
   };
   const start = model => executeColabRecipe(ctx, {
-    accountId: 'mock', model, body: { audio: 'YQ==', input: '你好', async: true },
+    model, body: { audio: 'YQ==', input: '你好', async: true },
   }, { run });
   const jobs = [start(recipes[0]), start(recipes[0]), start(recipes[1])];
   await new Promise(resolve => setImmediate(resolve));
@@ -335,21 +349,25 @@ test('配置读取优先 ctx.config.get，并兼容旧 store', async () => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-test('后台任务完成后保留半小时', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('后台任务完成后未领取保留 72 小时，领取后回到半小时', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const api = plugin({ webProvider: () => ({ accounts: () => [] }) });
   const ctx = { store: { read: () => undefined } };
   const { remote } = await api.execute(ctx, { model: recipes[0].id, body: { async: true } });
   const poll = () => api.execute(ctx, { task: true, remote });
   await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(30 * 60_000);
   assert.equal((await poll()).status, 400);
   t.mock.timers.tick(30 * 60_000);
   assert.equal((await poll()).status, 404);
 });
 
-test('Whisper 完成后重建插件可凭原账号和任务读回，不保存输入、凭据或 CLI 日志', async () => {
-  const rows = new Map();
-  const ctx = { store: { read: k => structuredClone(rows.get(k)), save: (k,v) => rows.set(k, structuredClone(v)) } };
+test('Whisper 完成后重建插件可凭原账号和任务读回，不保存输入、凭据或 CLI 日志', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-colab-bind-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = memoryStore();
+  store.save('cli-bindings', { alice: { configPath: writeConfig(dir, 'alice.json') } });
+  const ctx = { store };
   const req = { accountId: 'alice', runId: 'one', model: recipes[0].id, body: { async: true, audio: 'private-sample' } };
   let calls = 0;
   const create = () => {
@@ -377,7 +395,7 @@ test('Whisper 完成后重建插件可凭原账号和任务读回，不保存输
   assert.equal(result.body.srt, '字幕');
   assert.deepEqual(await restored.execute(ctx, poll), result);
   assert.equal(calls, 1);
-  assert.doesNotMatch(JSON.stringify([...rows]), /private-sample|private-log/);
+  assert.doesNotMatch(JSON.stringify([...store.rows]), /private-sample|private-log/);
 });
 
 test('Whisper 进程中断、执行失败和到期后均不重跑，不跨任务取回', async t => {
@@ -399,7 +417,6 @@ test('Whisper 进程中断、执行失败和到期后均不重跑，不跨任务
   assert.doesNotMatch(JSON.stringify([...rows]), /private-trace/);
   t.mock.timers.tick(30 * 60_000 + 1);
   assert.equal(poll().body.code, 'COLAB_RESULT_MISSING');
-  assert.deepEqual([...rows.values()], [[]]);
   assert.equal(calls, 2);
 });
 
@@ -422,4 +439,174 @@ test('转写登记失败时不得启动 CLI，完成存储失败时仍可从原�
   assert.equal(calls, 1);
   assert.equal(jobs.poll(ctx, { remote }).body.recoveryUnavailable, true);
   assert.equal(jobs.poll(ctx, { remote }).body.text, 'test');
+});
+
+test('明确账号只使用该账号已绑定 CLI，未绑定不回落默认配置', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-colab-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = process.env.COLAB_CONFIG_PATH;
+  delete process.env.COLAB_CONFIG_PATH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COLAB_CONFIG_PATH;
+    else process.env.COLAB_CONFIG_PATH = previous;
+  });
+  const alice = writeConfig(dir, 'alice.json');
+  const fallback = writeConfig(dir, 'default.json');
+  const store = memoryStore();
+  store.save('cli-bindings', { alice: { configPath: alice } });
+  store.save('runtime-config', { cliPath: process.execPath, defaultConfigPath: fallback });
+  const ctx = { store };
+  assert.equal(resolveAccountConfigPath(ctx, 'alice'), alice);
+  assert.equal(resolveAccountConfigPath(ctx, 'bob'), '');
+  assert.equal(resolveAccountConfigPath(ctx), fallback);
+
+  let ran = 0;
+  const unbound = await executeColabRecipe(ctx, {
+    accountId: 'bob', model: recipes[0], body: { audio: 'YQ==' },
+  }, { run: async () => { ran++; return { code: 0, stdout: '' }; } });
+  assert.equal(unbound.status, 403);
+  assert.equal(unbound.body.code, 'CLI_ACCOUNT_UNBOUND');
+  assert.match(unbound.body.error, /未执行/);
+  assert.equal(ran, 0);
+
+  const commands = [];
+  const bound = await executeColabRecipe(ctx, {
+    accountId: 'alice', model: recipes[0], body: { audio: 'YQ==' },
+  }, {
+    run: async (_bin, args) => {
+      commands.push(args);
+      return { code: 0, stdout: '__PG_COLAB_RESULT__{"text":"hi","srt":"hi","segments":[{"start":0,"end":1}]}' };
+    },
+    scheduleCleanup: async () => {},
+  });
+  assert.equal(bound.status, 200);
+  assert.ok(commands.every(args => args[0] === '--config' && args[1] === alice));
+});
+
+test('清单只把已绑定且具备资格的账号列为执行账号，指定未绑定账号不改选', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-colab-catalog-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = process.env.COLAB_CONFIG_PATH;
+  delete process.env.COLAB_CONFIG_PATH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COLAB_CONFIG_PATH;
+    else process.env.COLAB_CONFIG_PATH = previous;
+  });
+  const store = memoryStore();
+  store.save('runtime-config', { cliPath: process.execPath, defaultConfigPath: writeConfig(dir, 'default.json') });
+  store.save('cli-bindings', { bob: { configPath: writeConfig(dir, 'bob.json') } });
+  const accounts = [
+    { id: 'alice', accountInfo: { eligibleGpus: ['T4'] } },
+    { id: 'bob', accountInfo: { eligibleGpus: ['T4'] } },
+    { id: 'cara', accountInfo: { eligibleGpus: [] } },
+  ];
+  const api = plugin({ webProvider: () => ({
+    accounts: async () => accounts,
+    models: async (_ctx, args = {}) => recipes.map(model => {
+      const ids = accounts
+        .filter(acc => !args.accountId || acc.id === args.accountId)
+        .filter(acc => model.computeTier === 'CPU' || acc.accountInfo.eligibleGpus.includes('T4'))
+        .map(acc => acc.id);
+      return { ...model, accountId: ids[0], accountIds: ids, unavailableMessage: ids.length ? undefined : '当前账号无权运行该配方' };
+    }),
+    execute: async (_ctx, req) => ({ status: 200, body: { accountId: req.accountId } }),
+  }) });
+  const ctx = { store };
+  const listed = await api.models(ctx);
+  for (const row of listed) {
+    assert.equal(row.accountId, 'bob');
+    assert.deepEqual(row.accountIds, ['bob']);
+    assert.equal(row.offline, false);
+  }
+  const unbound = await api.models(ctx, { accountId: 'alice' });
+  assert.equal(unbound[0].accountId, undefined);
+  assert.equal(unbound[0].offline, true);
+  assert.equal(unbound[0].computePlan.action, 'bind_cli');
+  assert.match(unbound[0].unavailableMessage, /尚未绑定/);
+  const denied = await api.execute(ctx, { accountId: 'alice', model: recipes[0].id, body: { audio: 'YQ==' } });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.code, 'CLI_ACCOUNT_UNBOUND');
+  const unqualified = await api.models(ctx, { accountId: 'cara' });
+  assert.equal(unqualified.find(row => row.id === 'qwen3-tts').accountId, undefined);
+  const ran = await api.execute(ctx, { model: recipes[1].id, body: { input: '你好', ref_audio: 'YQ==' } });
+  assert.equal(ran.body.accountId, 'bob');
+});
+
+test('无账号 standalone 仍可使用默认 CLI 配置', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-colab-standalone-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = process.env.COLAB_CONFIG_PATH;
+  delete process.env.COLAB_CONFIG_PATH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COLAB_CONFIG_PATH;
+    else process.env.COLAB_CONFIG_PATH = previous;
+  });
+  const fallback = writeConfig(dir, 'default.json');
+  const store = memoryStore();
+  store.save('runtime-config', { cliPath: process.execPath, defaultConfigPath: fallback });
+  const api = plugin({ webProvider: () => ({ accounts: async () => [], models: async () => [] }) });
+  const listed = await api.models({ store });
+  assert.equal(listed[0].offline, false);
+  const commands = [];
+  const result = await executeColabRecipe({ store }, {
+    model: recipes[0], body: { audio: 'YQ==' },
+  }, {
+    run: async (_bin, args) => {
+      commands.push(args);
+      return { code: 0, stdout: '__PG_COLAB_RESULT__{"text":"hi","srt":"hi","segments":[{"start":0,"end":1}]}' };
+    },
+    scheduleCleanup: async () => {},
+  });
+  assert.equal(result.status, 200);
+  assert.ok(commands.every(args => args[0] === '--config' && args[1] === fallback));
+});
+
+test('未领取结果 72 小时内可取回，领取后半小时到期，查询不延期', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 5_000 });
+  const { transcriptionJobs } = await import('./transcription-jobs.mjs');
+  const store = memoryStore();
+  const ctx = { store };
+  const jobs = transcriptionJobs();
+  const req = { accountId: 'alice', runId: 'keep' };
+  const pending = jobs.submit(ctx, req, () => ({ status: 200, body: { text: '字幕', srt: '1', segments: [{ start: 0, end: 1, text: '字幕' }] } }));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(71 * 60 * 60_000);
+  const restored = transcriptionJobs();
+  const first = restored.poll(ctx, { ...req, remote: pending.remote });
+  assert.equal(first.state, 'succeeded');
+  t.mock.timers.tick(20 * 60_000);
+  assert.equal(restored.poll(ctx, { ...req, remote: pending.remote }).state, 'succeeded');
+  t.mock.timers.tick(10 * 60_000 + 1);
+  assert.equal(restored.poll(ctx, { ...req, remote: pending.remote }).body.code, 'COLAB_RESULT_MISSING');
+
+  const late = jobs.submit(ctx, { ...req, runId: 'late' }, () => ({ status: 200, body: { text: '晚', srt: '1', segments: [{ start: 0, end: 1, text: '晚' }] } }));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(72 * 60 * 60_000 + 1);
+  assert.equal(transcriptionJobs().poll(ctx, { accountId: 'alice', runId: 'late', remote: late.remote }).body.code, 'COLAB_RESULT_MISSING');
+});
+
+test('达到上限时先清理已领取结果，未领取超限与存储损坏都明确失败', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 9_000 });
+  const { transcriptionJobs } = await import('./transcription-jobs.mjs');
+  const store = memoryStore();
+  const ctx = { store };
+  const jobs = transcriptionJobs();
+  const remotes = [];
+  for (let i = 0; i < 128; i++) {
+    remotes.push(jobs.submit(ctx, { accountId: 'alice', runId: 'r' + i }, () => ({ status: 200, body: { text: 't', srt: 's', segments: [] } })).remote);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.read('transcription-jobs-v1').filter(job => job.state === 'succeeded').length, 128);
+  jobs.poll(ctx, { accountId: 'alice', runId: 'r0', remote: remotes[0] });
+  const extra = jobs.submit(ctx, { accountId: 'alice', runId: 'extra' }, () => ({ status: 200, body: { text: 'n', srt: 's', segments: [] } }));
+  assert.equal(extra.status, 202);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(transcriptionJobs().poll(ctx, { accountId: 'alice', runId: 'r0', remote: remotes[0] }).body.code, 'COLAB_RESULT_MISSING');
+  const blocked = jobs.submit(ctx, { accountId: 'alice', runId: 'full' }, () => ({ status: 200, body: { text: 'x' } }));
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.body.error, /128/);
+
+  store.save('transcription-jobs-v1', { broken: true });
+  const corrupt = transcriptionJobs().poll(ctx, { accountId: 'alice', runId: 'full', remote: extra.remote });
+  assert.equal(corrupt.body.code, 'COLAB_STORE_FAILED');
 });

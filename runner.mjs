@@ -13,6 +13,9 @@ import { spawn, execFileSync } from 'node:child_process';
  * 2. 环境变量 COLAB_CLI_PATH / COLAB_CONFIG_PATH
  * 3. 相对仓库 .venv 中的 colab 可执行文件
  * 4. Windows 常见 Python 用户目录 Scripts/colab.exe 与系统 PATH（where colab / which colab）
+ *
+ * CLI 配置文件：有 accountId 时只使用该账号 cli-bindings 中仍存在的路径；
+ * 未绑定不得回落到默认配置或其他账号。无 accountId 的 standalone 才使用默认配置。
  */
 function findWindowsPythonColabCandidates() {
   if (process.platform !== 'win32') return [];
@@ -84,10 +87,13 @@ export function resolveColabCli(ctx) {
 }
 
 export function resolveAccountConfigPath(ctx, accountId) {
-  const bindings = ctx?.store?.read?.('cli-bindings') || {};
-  const bound = accountId && bindings[accountId]?.configPath;
-  if (typeof bound === 'string' && bound.trim() && fs.existsSync(bound)) {
-    return path.resolve(bound);
+  if (accountId) {
+    const bindings = ctx?.store?.read?.('cli-bindings') || {};
+    const bound = bindings[accountId]?.configPath;
+    if (typeof bound === 'string' && bound.trim() && fs.existsSync(bound)) {
+      return path.resolve(bound);
+    }
+    return '';
   }
   const cfg = ctx?.store?.read?.('runtime-config') || {};
   const envCfg = process.env.COLAB_CONFIG_PATH || cfg.defaultConfigPath || '';
@@ -463,6 +469,15 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
     };
   }
   const configPath = resolveAccountConfigPath(ctx, accountId);
+  if (accountId && !configPath) {
+    return {
+      status: 403,
+      body: {
+        code: 'CLI_ACCOUNT_UNBOUND',
+        error: '该账号尚未绑定有效的 Google Colab CLI 配置，未执行。请先为该账号绑定 CLI，不会改用其他账号或默认配置。',
+      },
+    };
+  }
 
   return withAccountLock(`${accountId || configPath || 'default-cli'}:${model.computeTier}`, async () => {
     const leaseId = 'pg-' + randomUUID();
