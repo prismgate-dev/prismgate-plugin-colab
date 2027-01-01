@@ -1,5 +1,8 @@
 # 更新日志
 
+## 1.1.3
+- Whisper 使用 FFmpeg 解码为 16 kHz 单声道 float32 波形，绕过部分 Colab 环境不兼容的 av.open(metadata_errors=...)。1.1.2 的临时文件方案仍会触发此错误。
+
 ## 1.1.2
 - 修复 Colab Python 3.13 + PyAV 在 `faster-whisper` 中直接从 `io.BytesIO` 解码音频报错的问题，改为写入临时文件传路径并在完成后自动清理。
 

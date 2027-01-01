@@ -168,28 +168,26 @@ def stamp(t):
 
 
 def transcribe(media):
-    install("faster-whisper>=1.1.0,<2", "soundfile")
-    import os
-    import tempfile
+    import numpy as np
+    pcm = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+         "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+        input=media, stdout=subprocess.PIPE, check=True).stdout
+    audio = np.frombuffer(pcm, dtype="<f4").copy()
+    if not audio.size or not np.isfinite(audio).all():
+        raise ValueError("无效音频")
+    install("faster-whisper>=1.1.0,<2")
     from faster_whisper import WhisperModel
     model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
-    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    try:
-        tmp.write(media)
-        tmp.close()
-        stream, info = model.transcribe(tmp.name, word_timestamps=True)
-        segments, cues = [], []
-        for seg in stream:
-            if not seg.text.strip():
-                continue
-            words = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words or []]
-            segments.append(dict(start=seg.start, end=seg.end, text=seg.text, words=words))
-            cues.append(f"{len(segments)}\n{stamp(seg.start)} --> {stamp(seg.end)}\n{seg.text.strip()}\n")
-    finally:
-        try:
-            os.unlink(tmp.name)
-        except OSError:
-            pass
+    # NumPy input skips faster-whisper's incompatible av.open(metadata_errors=...) call.
+    stream, info = model.transcribe(audio, word_timestamps=True)
+    segments, cues = [], []
+    for seg in stream:
+        if not seg.text.strip():
+            continue
+        words = [{"word": w.word, "start": w.start, "end": w.end} for w in seg.words or []]
+        segments.append(dict(start=seg.start, end=seg.end, text=seg.text, words=words))
+        cues.append(f"{len(segments)}\n{stamp(seg.start)} --> {stamp(seg.end)}\n{seg.text.strip()}\n")
     if not segments:
         raise ValueError("未识别到语音")
     return dict(text="".join(s["text"] for s in segments).strip(), language=info.language,

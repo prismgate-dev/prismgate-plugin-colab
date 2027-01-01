@@ -142,7 +142,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   ]);
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
-  assert.equal(manifest.version, '1.1.2');
+  assert.equal(manifest.version, '1.1.3');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -154,7 +154,9 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
 
 test('只调用指定推理引擎，测试模式缺素材或缺文案也必须失败', async () => {
   const runner = source('./runner.mjs');
-  assert.doesNotMatch(runner, /ffmpeg|anullsrc|color=c?=?blue|sd-turbo|syntheticVideo|createTest|talking-sonic|ltx-video|music-acestep|upscale-rife|foley|basicsr/i);
+  assert.equal(runner.match(/ffmpeg/gi)?.length, 1);
+  assert.match(runner, /"ffmpeg".*"-protocol_whitelist", "pipe",\s*"-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"/);
+  assert.doesNotMatch(runner, /anullsrc|color=c?=?blue|sd-turbo|syntheticVideo|createTest|talking-sonic|ltx-video|music-acestep|upscale-rife|foley|basicsr/i);
   assert.match(runner, /WhisperModel\("large-v3-turbo", device="cpu", compute_type="int8"\)/);
   assert.match(runner, /word_timestamps=True/);
   assert.match(runner, /Qwen\/Qwen3-TTS-12Hz-0\.6B-Base/);
@@ -182,6 +184,8 @@ compile(tree, "outer", "exec")
 inner = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("import base64"))
 compile(inner, "inner", "exec")
 exec(inner.split("main(json.load")[0])
+assert 'model.transcribe(audio, word_timestamps=True)' in inner
+assert 'np.frombuffer(pcm' in inner and '"-ar", "16000"' in inner
 assert stamp(61.125) == "00:01:01,125"
 assert stamp(3600.5) == "01:00:00,500"
 `], { input: script, encoding: 'utf8' });
