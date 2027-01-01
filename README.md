@@ -14,7 +14,9 @@
 
 ## v1.1.0 模型
 
-安装 `pip install google-colab-cli`，运行 `colab auth login`，多账号分别绑定 CLI 配置。输入媒体用 Base64 或 Data URL，也可放在 `file`。试运行同样需要真实输入。首次运行会在远端安装依赖并下载权重，单次超时 1200 秒。
+安装 `pip install google-colab-cli`，运行 `colab auth login`，多账号分别绑定 CLI 配置。输入媒体用 Base64 或 Data URL，也可放在 `file`。试运行同样需要真实输入。首次运行会在远端安装依赖并下载权重，同步配方超时 1200 秒。复用会话时跳过已安装的推理依赖，同一账号的 CPU 和 T4 可并行执行。
+
+Whisper 默认使用 `beam_size=1` 和 `vad_filter=true`，可通过同名请求字段覆盖。设置 `async: true` 或去除 Data URL 前缀后的 Base64 文本超过 1,500,000 字节时，插件返回 202 和 `remote`。使用 `task: true` 和原 `remote` 轮询，运行中返回 202，成功返回 200 和完整字幕，失败保留执行错误。后台 CLI 执行上限为 600 秒。结果在当前插件进程中保留 30 分钟，过期或进程重启后轮询返回 404。
 
 | 模型 | 运行时 | 输入与输出 | 许可 |
 | --- | --- | --- | --- |

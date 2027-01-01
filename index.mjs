@@ -1,9 +1,10 @@
 import { sessionProvider, checkResponse, failSession } from './session.mjs';
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from './runner.mjs';
+import { asyncTranscription, resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from './runner.mjs';
 
 /**
  * Google Colab 独立 Node 插件（声明式配方清单 + 零硬编码隔离 CLI 执行器）。
@@ -95,6 +96,22 @@ async function readBalance(ctx, profileId) {
   return balance;
 }
 
+const asyncJobs = new Map();
+
+function submit(model, body, execute) {
+  if (!asyncTranscription(model, body ?? {})) return execute();
+  const remote = randomUUID();
+  const pending = { status: 202, remote, state: 'processing', body: { status: 'processing' } };
+  asyncJobs.set(remote, pending);
+  new Promise(resolve => setImmediate(resolve)).then(execute).catch(error => ({
+    status: 502, body: { code: 'COLAB_EXEC_FAILED', error: error?.message || String(error) },
+  })).then(result => {
+    asyncJobs.set(remote, { ...result, remote, state: result.status === 200 ? 'succeeded' : 'failed' });
+    setTimeout(() => asyncJobs.delete(remote), 30 * 60_000).unref();
+  });
+  return pending;
+}
+
 export default ({ webProvider }) => {
   const base = sessionProvider(webProvider, {
     id: 'colab',
@@ -178,12 +195,15 @@ export default ({ webProvider }) => {
       });
     },
     async execute(ctx, req = {}) {
+      if (req.task && req.remote) {
+        return asyncJobs.get(req.remote) ?? { status: 404, body: { error: '任务不存在或已过期' } };
+      }
       const modelId = req.model || req.body?.model;
       const model = COLAB_MODELS.find(m => m.id === modelId);
       if (!model) return offlineResponse(modelId);
       const accounts = await base.accounts(ctx, 'accounts');
       if (!accounts.length && !req.accountId && !ctx.store.read('stopped')) {
-        return executeColabRecipe(ctx, { model, body: req.body || {} });
+        return submit(modelId, req.body, () => executeColabRecipe(ctx, { model, body: req.body || {} }));
       }
       const rows = await this.models(ctx, { accountId: req.accountId });
       const candidate = rows.find(row => row.id === modelId);
@@ -193,7 +213,7 @@ export default ({ webProvider }) => {
           code: 'ACCOUNT_MODEL_UNAUTHORIZED', error: candidate?.unavailableMessage || '当前账号无权运行该配方',
         } };
       }
-      return base.execute(ctx, { ...req, accountId: candidate.accountId, model: modelId });
+      return submit(modelId, req.body, () => base.execute(ctx, { ...req, accountId: candidate.accountId, model: modelId }));
     },
   };
 };

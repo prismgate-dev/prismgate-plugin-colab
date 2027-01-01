@@ -150,6 +150,7 @@ function extractPromptText(body = {}) {
 }
 
 const inference = String.raw`import base64
+import importlib.util
 import io
 import json
 import subprocess
@@ -167,7 +168,7 @@ def stamp(t):
     return f"{hours:02}:{minutes:02}:{seconds:02},{ms:03}"
 
 
-def transcribe(media):
+def transcribe(media, beam_size=1, vad_filter=True):
     import numpy as np
     pcm = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
@@ -176,11 +177,13 @@ def transcribe(media):
     audio = np.frombuffer(pcm, dtype="<f4").copy()
     if not audio.size or not np.isfinite(audio).all():
         raise ValueError("无效音频")
-    install("faster-whisper>=1.1.0,<2")
+    if importlib.util.find_spec("faster_whisper") is None:
+        install("faster-whisper>=1.1.0,<2")
     from faster_whisper import WhisperModel
     model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
     # NumPy input skips faster-whisper's incompatible av.open(metadata_errors=...) call.
-    stream, info = model.transcribe(audio, word_timestamps=True)
+    stream, info = model.transcribe(audio, word_timestamps=True, beam_size=beam_size,
+                                    vad_filter=vad_filter, condition_on_previous_text=False)
     segments, cues = [], []
     for seg in stream:
         if not seg.text.strip():
@@ -195,7 +198,8 @@ def transcribe(media):
 
 
 def synthesize(media, text, transcript):
-    install("qwen-tts", "soundfile")
+    if importlib.util.find_spec("qwen_tts") is None:
+        install("qwen-tts", "soundfile")
     import numpy as np
     import soundfile as sf
     import torch
@@ -227,7 +231,8 @@ def synthesize(media, text, transcript):
 
 
 def upscale(media):
-    install("spandrel>=0.4,<1")
+    if importlib.util.find_spec("spandrel") is None:
+        install("spandrel>=0.4,<1")
     import hashlib
     import pathlib
     import urllib.request
@@ -258,7 +263,7 @@ def upscale(media):
 def main(request):
     media = base64.b64decode(request["media"], validate=True)
     if request["id"] == "whisper-large-v3-turbo":
-        result = transcribe(media)
+        result = transcribe(media, **request["options"])
     elif request["id"] == "qwen3-tts":
         result = synthesize(media, request["text"], request["transcript"])
     elif request["id"] == "realesrgan-x2plus":
@@ -267,6 +272,12 @@ def main(request):
         raise ValueError("未知配方")
     print("__PG_COLAB_RESULT__" + json.dumps(result, allow_nan=False))
 `;
+
+export function asyncTranscription(id, body = {}) {
+  if (id !== 'whisper-large-v3-turbo') return false;
+  const audio = body.ref_audio ?? body.reference_audio ?? body.audio ?? body.file;
+  return body.async === true || Buffer.byteLength(stripDataUrl(audio)) > 1_500_000;
+}
 
 export function buildRecipeScript(id, body = {}) {
   if (!['whisper-large-v3-turbo', 'qwen3-tts', 'realesrgan-x2plus'].includes(id)) throw Error('未知配方');
@@ -281,7 +292,18 @@ export function buildRecipeScript(id, body = {}) {
   if (id === 'qwen3-tts' && !text) throw Error('请提供朗读文本');
   if (!media && hasText(body.ref_text)) throw Error('参考原文需要对应的参考音频');
   const transcript = hasText(body.ref_text) ? body.ref_text.trim() : '';
-  const request = JSON.stringify({ id, media, text, transcript });
+  const options = {};
+  if (id === 'whisper-large-v3-turbo') {
+    if (body.beam_size !== undefined) {
+      if (!Number.isSafeInteger(body.beam_size) || body.beam_size < 1) throw Error('beam_size 必须为正整数');
+      options.beam_size = body.beam_size;
+    }
+    if (body.vad_filter !== undefined) {
+      if (typeof body.vad_filter !== 'boolean') throw Error('vad_filter 必须为布尔值');
+      options.vad_filter = body.vad_filter;
+    }
+  }
+  const request = JSON.stringify({ id, media, text, transcript, options });
   // 在独立进程加载依赖，复用会话时不保留模型或占用显存。
   return `import subprocess, sys
 print("__PG_COLAB_STARTED__", flush=True)
@@ -438,7 +460,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
   }
   const configPath = resolveAccountConfigPath(ctx, accountId);
 
-  return withAccountLock(configPath || 'default-cli', async () => {
+  return withAccountLock(`${accountId || configPath || 'default-cli'}:${model.computeTier}`, async () => {
     const leaseId = 'pg-' + randomUUID();
     const leases = ctx?.store?.read?.('cli-leases') || {};
     leases[leaseId] = {
@@ -452,11 +474,12 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
     const tmpFile = path.join(os.tmpdir(), `prismgate-colab-${leaseId}.py`);
     try {
       fs.writeFileSync(tmpFile, scriptSource, 'utf8');
-      const timeoutSec = Math.max(60, Math.min(1200, Number(model.timeoutSeconds || 180)));
+      const background = asyncTranscription(model.id, body);
+      const timeoutSec = background ? 600 : Math.max(60, Math.min(1200, Number(model.timeoutSeconds || 180)));
       const configArgs = configPath ? ['--config', configPath] : [];
       const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
       const timeoutArgs = ['--timeout', String(timeoutSec)];
-      const timeoutMs = (timeoutSec + 20) * 1000;
+      const timeoutMs = background ? 600_000 : (timeoutSec + 20) * 1000;
       const stopArgs = name => [...configArgs, 'stop', '-s', name];
       let res;
       let allocated = false;

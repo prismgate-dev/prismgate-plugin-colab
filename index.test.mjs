@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { planCompute } from './index.mjs';
-import { classifyCliFailure, executeColabRecipe } from './runner.mjs';
+import { allocationFailure, classifyCliFailure, executeColabRecipe } from './runner.mjs';
 
 test('按账号独立判断 CPU 和 T4，清单优先于套餐', async () => {
   for (const [accountInfo, t4] of [
@@ -55,7 +55,6 @@ test('权益与 CLI 区分失效、验证、算力与配额异常', async () => 
 });
 
 test('分配失败才返回账号冷却信号，身份验证保持原有处理', async () => {
-  const { allocationFailure } = await import('./runner.mjs');
   for (const detail of ['HTTP 503 while allocating T4', 'HTTP 503 capacity limit', 'HTTP 429 while allocating T4']) {
     assert.deepEqual(allocationFailure(detail), { status: 429, retryable: true, cooldownScope: 'account', retryAfterMs: 120000, body: { code: 'RATE_LIMITED', retryable: true, error: 'Colab 当前账号暂无法分配算力（503/限流），将自动切换其他可用账号' } });
   }
@@ -142,7 +141,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   ]);
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
-  assert.equal(manifest.version, '1.1.3');
+  assert.equal(manifest.version, '1.2.0');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -184,7 +183,11 @@ compile(tree, "outer", "exec")
 inner = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("import base64"))
 compile(inner, "inner", "exec")
 exec(inner.split("main(json.load")[0])
-assert 'model.transcribe(audio, word_timestamps=True)' in inner
+assert 'model.transcribe(audio, word_timestamps=True,' in inner
+assert transcribe.__defaults__ == (1, True)
+assert 'condition_on_previous_text=False' in inner
+for module in ('faster_whisper', 'qwen_tts', 'spandrel'):
+    assert f'if importlib.util.find_spec("{module}") is None:' in inner
 assert 'np.frombuffer(pcm' in inner and '"-ar", "16000"' in inner
 assert stamp(61.125) == "00:01:01,125"
 assert stamp(3600.5) == "01:00:00,500"
@@ -208,4 +211,80 @@ test('仅分配阶段触发账号冷却，远端错误和残缺产物不会成�
   for (const data of ['', '{}', '{', '{"audio_b64":"UklGR"}']) {
     assert.equal((await execute(0, '__PG_COLAB_RESULT__' + data)).status, 502);
   }
+});
+
+test('Whisper 接受显式解码选项', () => {
+  const script = buildRecipeScript(recipes[0].id, { audio: 'YQ==', beam_size: 4, vad_filter: false });
+  assert.ok(script.replaceAll(String.fromCharCode(92), '').includes('"options":{"beam_size":4,"vad_filter":false}'));
+});
+
+test('同账号 CPU 与 T4 并行，同类串行，后台 CLI 使用十分钟超时', async () => {
+  const ctx = { store: { read: key => key === 'runtime-config' ? { cliPath: process.execPath } : { reuseSession: false } } };
+  const gate = Promise.withResolvers();
+  const starts = [];
+  const run = async (_, args, timeout) => {
+    starts.push([args.includes('--gpu'), args[args.indexOf('--timeout') + 1], timeout]);
+    await gate.promise;
+    return { code: 0, stdout: '' };
+  };
+  const start = model => executeColabRecipe(ctx, {
+    accountId: 'mock', model, body: { audio: 'YQ==', input: '你好', async: true },
+  }, { run });
+  const jobs = [start(recipes[0]), start(recipes[0]), start(recipes[1])];
+  await new Promise(resolve => setImmediate(resolve));
+  const concurrent = starts.slice();
+  gate.resolve();
+  await Promise.all(jobs);
+  assert.deepEqual(concurrent.map(row => row[0]), [false, true]);
+  assert.deepEqual(concurrent[0], [false, '600', 600000]);
+  assert.equal(starts.length, 3);
+});
+
+test('Whisper 同步边界、异步轮询、重复取回、冷却和执行失败', async () => {
+  const model = recipes[0].id;
+  const gate = Promise.withResolvers();
+  const success = { status: 200, body: { text: '你好', srt: '字幕' } };
+  let run = () => success;
+  const api = plugin({ webProvider: () => ({ accounts: () => [account], execute: () => run() }) });
+  api.models = () => [{ id: model, accountId: account.id }];
+  const submit = body => api.execute({}, { model, body });
+  const poll = remote => api.execute({}, { task: true, remote });
+  assert.equal((await poll('unknown')).status, 404);
+  assert.deepEqual(await submit({ audio: 'A'.repeat(1500000) }), success);
+  run = () => gate.promise;
+  const pending = await submit({ file: 'data:audio/wav;base64,' + 'A'.repeat(1500004) });
+  assert.ok(pending.remote);
+  assert.deepEqual(pending, { status: 202, remote: pending.remote, state: 'processing', body: { status: 'processing' } });
+  assert.deepEqual(await poll(pending.remote), pending);
+  gate.resolve(success);
+  await new Promise(resolve => setImmediate(resolve));
+  const done = { ...success, remote: pending.remote, state: 'succeeded' };
+  assert.deepEqual(await poll(pending.remote), done);
+  assert.deepEqual(await poll(pending.remote), done);
+  for (const failure of [allocationFailure('503 GPU capacity'), { status: 502, body: { error: '推理失败' } }]) {
+    run = () => failure;
+    const { status, remote } = await submit({ async: true, audio: 'YQ==' });
+    assert.equal(status, 202);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await poll(remote), { ...failure, remote, state: 'failed' });
+  }
+  run = () => { throw Error('CLI unavailable'); };
+  const { remote } = await submit({ async: true, audio: 'YQ==' });
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = await poll(remote);
+  assert.equal(failed.status, 502);
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.body.error, 'CLI unavailable');
+});
+
+test('后台任务完成后保留半小时', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const api = plugin({ webProvider: () => ({ accounts: () => [] }) });
+  const ctx = { store: { read: () => undefined } };
+  const { remote } = await api.execute(ctx, { model: recipes[0].id, body: { async: true } });
+  const poll = () => api.execute(ctx, { task: true, remote });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await poll()).status, 400);
+  t.mock.timers.tick(30 * 60_000);
+  assert.equal((await poll()).status, 404);
 });
