@@ -1,6 +1,6 @@
 {
   "name": "@prismgate/plugin-colab",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "MIT",
   "private": true,
   "prismGate": {
@@ -22,5 +22,5 @@
   "main": "./index.mjs",
   "author": "prismgate-dev",
   "repository": "https://github.com/prismgate-dev/prismgate-plugin-colab",
-  "description": "Google Colab remote CPU/T4/A100 recipes plugin for PrismGate"
+  "description": "Google Colab remote CPU/T4 recipes and A100 Notebook guide plugin for PrismGate"
 }

@@ -7,7 +7,7 @@ import { resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from '.
 
 /**
  * Google Colab 独立 Node 插件（声明式配方清单 + 零硬编码隔离 CLI 执行器）。
- * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json CPU/T4/A100 配方、
+ * 支持隔离网页登录 https://colab.research.google.com/、声明式 recipes.json CPU/T4 配方、
  * 按账号独立配置绑定与自动租约释放。
  */
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -35,11 +35,11 @@ export function planCompute(modelId, state = {}) {
   return { ...plan, action: 'confirm_allocation', release: true };
 }
 
-const guides = () => COLAB_MODELS.filter((model) => model.notebookUrl).map((model) => ({
+const guides = () => [{
   title: 'MiniMax-H3 A100 量化版 Notebook',
-  url: model.notebookUrl,
-  localFile: model.localNotebook,
-}));
+  url: 'https://colab.research.google.com/github/prismgate-dev/prismgate-plugin-colab/blob/main/notebooks/MiniMax_H3_A100.ipynb',
+  localFile: 'notebooks/MiniMax_H3_A100.ipynb',
+}];
 
 function offlineResponse(modelId) {
   const model = COLAB_MODELS.find((m) => m.id === modelId);

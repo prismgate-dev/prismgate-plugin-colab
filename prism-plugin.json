@@ -1,16 +1,16 @@
 {
   "id": "colab",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "protocolVersion": 1,
   "name": "Google Colab",
   "family": "Google",
   "service": "colab",
-  "summary": "用 Google Colab 的远程 CPU / T4 / A100 算力运行开源音视频与图像配方，实时查看计算单元余额与在途实例。",
+  "summary": "用 Google Colab 的远程 CPU / T4 算力运行开源音视频与图像配方，实时查看计算单元余额与在途实例。",
   "riskNote": "消耗计算单元",
   "notices": [
     "可申请的 GPU 规格不保证随时有库存，短时高频连续分配 T4 可能触发 Colab 后端 HTTP 503 限流。",
-    "连接后按小时扣除计算单元（CU）。插件临时申请的会话会尝试自动释放，复用的在线 A100 请用完后手动断开。",
-    "MiniMax-H3 优先复用在线 A100，若 CLI 申请失败或缺少 ComfyUI，请用同一账号打开内置 Notebook 初始化。"
+    "连接后按小时扣除计算单元（CU）。插件临时申请的会话会尝试自动释放，网页手动连接的 A100 请用完后手动断开。",
+    "MiniMax-H3 仅提供 A100 Notebook 引导，请在 Colab 网页端手动运行。"
   ],
   "permissions": {
     "network": [
@@ -32,7 +32,7 @@
       "kind": "cli",
       "name": "colab",
       "label": "Google Colab CLI",
-      "hint": "远端执行 CPU / T4 / A100 配方前需在本机安装并登录 google-colab-cli。",
+      "hint": "远端执行 CPU / T4 配方前需在本机安装并登录 google-colab-cli。",
       "command": "pip install google-colab-cli",
       "versionArgs": [
         "--version"
