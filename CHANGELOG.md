@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.3.1
+
+- 清单声明 `mediaHosts`、`accountPrompt` 与 `identityMissingHint`，供宿主鉴权预览与 Google 登录引导使用。
+
 ## 1.3.0
 
 - 原子模型声明 `badge`、`offlineGuide` 与 `canTestWhenOffline`，保留 A100 Notebook 引导与三个原子模型。
