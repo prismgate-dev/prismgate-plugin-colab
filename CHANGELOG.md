@@ -1,5 +1,8 @@
 # 更新日志
 
+## 1.1.1
+- 修复 Colab T4（Turing 架构无原生 BF16）运行 `qwen3-tts` 时 `float16` 采样溢出触发 `CUDA error: device-side assert triggered` 的问题，改为 `torch.float32`（0.6B 权重约 2.4GB，T4 16GB 稳定零溢出）。
+
 ## 1.1.0
 
 - 对外仅使用原子模型 ID `whisper-large-v3-turbo`、`qwen3-tts`、`realesrgan-x2plus`。语音默认用 Vivian 合成，提供 `ref_audio` 后切换至声音克隆。

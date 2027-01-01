@@ -142,7 +142,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   ]);
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
-  assert.equal(manifest.version, '1.1.0');
+  assert.equal(manifest.version, '1.1.1');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();

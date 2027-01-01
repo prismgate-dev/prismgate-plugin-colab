@@ -199,7 +199,7 @@ def synthesize(media, text, transcript):
     model = Qwen3TTSModel.from_pretrained(
         ("Qwen/Qwen3-TTS-12Hz-0.6B-Base" if media else "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
         device_map="cuda:0",
-        dtype=torch.float16, attn_implementation="sdpa")
+        dtype=torch.float32, attn_implementation="sdpa")
     with torch.inference_mode():
         if media:
             wavs, sr = model.generate_voice_clone(
