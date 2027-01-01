@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.3.2
+
+- 将 `whisper-large-v3-turbo` 的模型分类从 `audio` 改为 `transcribe`，清单能力同步声明 `transcribe`。
+
 ## 1.3.1
 
 - 清单声明 `mediaHosts`、`accountPrompt` 与 `identityMissingHint`，供宿主鉴权预览与 Google 登录引导使用。

@@ -135,13 +135,14 @@ const recipes = JSON.parse(source('./recipes.json'));
 
 test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和原文件', async () => {
   assert.deepEqual(recipes.map(r => [r.id, r.category, r.computeTier, r.minVramGb, r.license]), [
-    ['whisper-large-v3-turbo', 'audio', 'CPU', 0, 'MIT'],
+    ['whisper-large-v3-turbo', 'transcribe', 'CPU', 0, 'MIT'],
     ['qwen3-tts', 'speech', 'T4', 8, 'Apache-2.0'],
     ['realesrgan-x2plus', 'image', 'T4', 4, 'BSD-3-Clause'],
   ]);
+  assert.equal(recipes.find(r => r.id === 'whisper-large-v3-turbo').category, 'transcribe');
   const manifest = JSON.parse(source('./prism-plugin.json'));
-  assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio']);
-  assert.equal(manifest.version, '1.3.1');
+  assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio', 'transcribe']);
+  assert.equal(manifest.version, '1.3.2');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();

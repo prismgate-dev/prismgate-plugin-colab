@@ -2,7 +2,7 @@
   {
     "id": "whisper-large-v3-turbo",
     "title": "Whisper large-v3-turbo 字幕",
-    "category": "audio",
+    "category": "transcribe",
     "license": "MIT",
     "computeTier": "CPU",
     "minVramGb": 0,
