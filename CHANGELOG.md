@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.3.5
+
+- 移除对宿主 `googleIdentity` 的依赖，改为插件内自包含 `google-web.mjs`，并通过 `pageIdentity` 识别当前 Google 账号。
+- 账号权益不再返回 `computeUnits` / `unitsPerHour` / `runtimeCount` / `eligibleGpus`，统一改为通用 `metrics[]` 与 `note`。
+- 配方对外改为 `requiredTier` / `badge`，不再返回 `computeTier`。
+
 ## 1.3.4
 
 - 指定账号时只使用该账号已绑定且文件仍有效的 CLI 配置；未绑定会明确拒绝，不再回落到其他账号或默认 CLI。无账号的 standalone 仍可使用默认 CLI。

@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import plugin from './index.mjs';
+import { currentGoogleIdentity } from './google-web.mjs';
 
 const spec = plugin({ webProvider: options => options });
+
+function gpuInfo(list, extra = {}) {
+  return { ...extra, metrics: [{ key: 'eligibleGpus', label: '可用算力', value: list.join(' / ') }] };
+}
 
 const account = { id: 'mock', profileId: 'test' };
 const response = (status, text = '') => ({ ok: status === 200, status, text: () => text });
@@ -28,20 +33,26 @@ function writeConfig(dir, name) {
   return file;
 }
 
+test('网页身份由插件自包含 pageIdentity 提供', () => {
+  assert.equal(spec.googleIdentity, undefined);
+  assert.equal(spec.pageIdentity, currentGoogleIdentity);
+});
+
 test('按账号独立判断 CPU 和 T4，清单优先于套餐', async () => {
   for (const [accountInfo, t4] of [
-    [{ eligibleGpus: ['T4'] }, true], [{ eligibleGpus: ['A100'] }, false],
-    [{ eligibleGpus: [], tier: 'Colab Pro+' }, false], [{ tier: 'Free' }, true],
+    [gpuInfo(['T4']), true], [gpuInfo(['A100']), false],
+    [gpuInfo([], { tier: 'Colab Pro+' }), false], [{ tier: 'Free' }, true],
     [{ tier: 'Colab Pro' }, true], [{}, false],
   ]) {
     const rows = await spec.discoverModels({}, { ...account, accountInfo });
     assert.equal(rows.length, 3);
     for (const row of rows) {
       assert.notEqual(row.id, 'talking-minimax-h3');
-      assert.ok(['CPU', 'T4'].includes(row.computeTier));
-      const allowed = row.computeTier === 'CPU' || t4;
+      assert.equal(row.computeTier, undefined);
+      assert.ok(['CPU', 'T4'].includes(row.requiredTier));
+      const allowed = row.requiredTier === 'CPU' || t4;
       assert.equal(!row.offline, allowed);
-      if (!allowed) assert.match(row.unavailableReason, new RegExp(row.computeTier));
+      if (!allowed) assert.match(row.unavailableReason, new RegExp(row.requiredTier));
     }
   }
 });
@@ -83,7 +94,7 @@ test('清单声明的默认配置与执行行为一致', () => {
 test('默认复用同账号空闲会话并按配置回收插件创建的会话', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'pg-colab-test-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const model = { id: 'whisper-large-v3-turbo', computeTier: 'CPU' };
+  const model = { id: 'whisper-large-v3-turbo', requiredTier: 'CPU' };
   const req = { model, body: { audio: 'YQ==' } };
   const commands = [];
   const cleanups = [];
@@ -148,7 +159,7 @@ const source = name => readFileSync(new URL(name, import.meta.url), 'utf8');
 const recipes = JSON.parse(source('./recipes.json'));
 
 test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和原文件', async () => {
-  assert.deepEqual(recipes.map(r => [r.id, r.category, r.computeTier, r.minVramGb, r.license]), [
+  assert.deepEqual(recipes.map(r => [r.id, r.category, r.requiredTier, r.minVramGb, r.license]), [
     ['whisper-large-v3-turbo', 'transcribe', 'CPU', 0, 'MIT'],
     ['qwen3-tts', 'speech', 'T4', 8, 'Apache-2.0'],
     ['realesrgan-x2plus', 'image', 'T4', 4, 'BSD-3-Clause'],
@@ -156,7 +167,7 @@ test('发布目录、硬件和许可证精确匹配，A100 仅保留原引导和
   assert.equal(recipes.find(r => r.id === 'whisper-large-v3-turbo').category, 'transcribe');
   const manifest = JSON.parse(source('./prism-plugin.json'));
   assert.deepEqual(manifest.capabilities, ['image', 'speech', 'audio', 'transcribe']);
-  assert.equal(manifest.version, '1.3.4');
+  assert.equal(manifest.version, '1.3.5');
   assert.equal(JSON.parse(source('./package.json')).version, manifest.version);
   assert.equal(spec.guides().length, 1);
   const [guide] = spec.guides();
@@ -293,7 +304,7 @@ test('Whisper 同步边界、异步轮询、重复取回、冷却和执行失败
 });
 
 test('原子模型声明 badge、offlineGuide 与 canTestWhenOffline', async () => {
-  const rows = await spec.discoverModels({}, { ...account, accountInfo: { eligibleGpus: ['T4'] } });
+  const rows = await spec.discoverModels({}, { ...account, accountInfo: gpuInfo(['T4']) });
   assert.deepEqual(rows.map(row => [row.id, row.badge, row.canTestWhenOffline]), [
     ['whisper-large-v3-turbo', 'CPU', true],
     ['qwen3-tts', 'T4', true],
@@ -308,13 +319,14 @@ test('原子模型声明 badge、offlineGuide 与 canTestWhenOffline', async () 
   for (const row of listed) {
     assert.equal(row.canTestWhenOffline, true);
     assert.ok(['CPU', 'T4'].includes(row.badge));
+    assert.equal(row.computeTier, undefined);
     assert.equal(row.offline, true);
     assert.equal(row.offlineGuide.action, 'open_notebook');
     assert.ok(row.offlineGuide.label && row.offlineGuide.detail && row.offlineGuide.actionLabel);
   }
 });
 
-test('账号权益补充 metrics 并保留旧计算单元字段', async () => {
+test('账号权益只返回通用 metrics 与 note', async () => {
   const info = await spec.readAccountInfo({
     webEval: async () => 'Colab Pro',
     webFetch: async () => ({
@@ -322,9 +334,17 @@ test('账号权益补充 metrics 并保留旧计算单元字段', async () => {
       text: () => JSON.stringify({ currentBalance: 12.5, consumptionRateHourly: 1.5, assignmentsCount: 1, eligibleGpus: ['T4'] }),
     }),
   }, account);
-  assert.equal(info.computeUnits, 12.5);
-  assert.equal(info.unitsPerHour, 1.5);
-  assert.deepEqual(info.metrics.map(item => item.key), ['computeUnits', 'unitsPerHour', 'runtimeCount']);
+  assert.equal(info.computeUnits, undefined);
+  assert.equal(info.unitsPerHour, undefined);
+  assert.equal(info.runtimeCount, undefined);
+  assert.equal(info.eligibleGpus, undefined);
+  assert.deepEqual(info.metrics, [
+    { key: 'computeUnits', label: '计算单元', value: 12.5, unit: 'CU' },
+    { key: 'unitsPerHour', label: '消耗速率', value: 1.5, unit: 'CU/h' },
+    { key: 'runtimeCount', label: '在线实例', value: 1, unit: '台' },
+    { key: 'eligibleGpus', label: '可用算力', value: 'T4' },
+  ]);
+  assert.match(info.note, /计算单元 12\.5 CU/);
 });
 
 test('配置读取优先 ctx.config.get，并兼容旧 store', async () => {
@@ -338,7 +358,7 @@ test('配置读取优先 ctx.config.get，并兼容旧 store', async () => {
       if (key === 'runtime-config') return { cliPath: process.execPath };
     } },
   };
-  await executeColabRecipe(ctx, { model: { id: 'whisper-large-v3-turbo', computeTier: 'CPU' }, body: { audio: 'YQ==' } }, {
+  await executeColabRecipe(ctx, { model: { id: 'whisper-large-v3-turbo', requiredTier: 'CPU' }, body: { audio: 'YQ==' } }, {
     run: async (_bin, args) => {
       commands.push(args);
       return { code: 0, stdout: '__PG_COLAB_RESULT__{"text":"hi","srt":"hi","segments":[{"start":0,"end":1}]}' };
@@ -496,16 +516,16 @@ test('清单只把已绑定且具备资格的账号列为执行账号，指定�
   store.save('runtime-config', { cliPath: process.execPath, defaultConfigPath: writeConfig(dir, 'default.json') });
   store.save('cli-bindings', { bob: { configPath: writeConfig(dir, 'bob.json') } });
   const accounts = [
-    { id: 'alice', accountInfo: { eligibleGpus: ['T4'] } },
-    { id: 'bob', accountInfo: { eligibleGpus: ['T4'] } },
-    { id: 'cara', accountInfo: { eligibleGpus: [] } },
+    { id: 'alice', accountInfo: gpuInfo(['T4']) },
+    { id: 'bob', accountInfo: gpuInfo(['T4']) },
+    { id: 'cara', accountInfo: gpuInfo([]) },
   ];
   const api = plugin({ webProvider: () => ({
     accounts: async () => accounts,
     models: async (_ctx, args = {}) => recipes.map(model => {
       const ids = accounts
         .filter(acc => !args.accountId || acc.id === args.accountId)
-        .filter(acc => model.computeTier === 'CPU' || acc.accountInfo.eligibleGpus.includes('T4'))
+        .filter(acc => model.requiredTier === 'CPU' || acc.accountInfo.metrics.some(item => item.key === 'eligibleGpus' && String(item.value).split(/\s*\/\s*/).includes('T4')))
         .map(acc => acc.id);
       return { ...model, accountId: ids[0], accountIds: ids, unavailableMessage: ids.length ? undefined : '当前账号无权运行该配方' };
     }),

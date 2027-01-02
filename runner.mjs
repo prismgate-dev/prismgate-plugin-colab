@@ -479,13 +479,14 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
     };
   }
 
-  return withAccountLock(`${accountId || configPath || 'default-cli'}:${model.computeTier}`, async () => {
+  const accelerator = model.requiredTier === 'T4' ? 'T4' : 'CPU';
+  return withAccountLock(`${accountId || configPath || 'default-cli'}:${accelerator}`, async () => {
     const leaseId = 'pg-' + randomUUID();
     const leases = ctx?.store?.read?.('cli-leases') || {};
     leases[leaseId] = {
       accountId: accountId || (configPath ? 'bound' : 'default-cli'),
       modelId: model.id,
-      accelerator: model.computeTier,
+      accelerator,
       createdAt: Date.now(),
       state: 'running',
     };
@@ -496,7 +497,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
       const background = asyncTranscription(model.id, body);
       const timeoutSec = background ? 600 : Math.max(60, Math.min(1200, Number(model.timeoutSeconds || 180)));
       const configArgs = configPath ? ['--config', configPath] : [];
-      const gpuArgs = model.computeTier && model.computeTier !== 'CPU' ? ['--gpu', model.computeTier] : [];
+      const gpuArgs = accelerator !== 'CPU' ? ['--gpu', accelerator] : [];
       const timeoutArgs = ['--timeout', String(timeoutSec)];
       const timeoutMs = background ? 600_000 : (timeoutSec + 20) * 1000;
       const stopArgs = name => [...configArgs, 'stop', '-s', name];
@@ -506,7 +507,7 @@ export async function executeColabRecipe(ctx, { accountId, model, body }, {
       try {
         if (reuseSession) {
           const status = await run(cliBin, [...configArgs, 'status'], 20000).catch(() => null);
-          const names = status?.code === 0 ? idleSessionNames(status.stdout, model.computeTier) : [];
+          const names = status?.code === 0 ? idleSessionNames(status.stdout, accelerator) : [];
           const name = names.find(name => managedSessionName.test(name)
             ? claimIdleSession(idleDirectory, name)
             : false) || names.find(name => !managedSessionName.test(name));

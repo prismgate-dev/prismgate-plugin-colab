@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { asyncTranscription, resolveColabCli, resolveAccountConfigPath, executeColabRecipe } from './runner.mjs';
+import { currentGoogleIdentity } from './google-web.mjs';
 
 /**
  * Google Colab 独立 Node 插件（声明式配方清单 + 零硬编码隔离 CLI 执行器）。
@@ -14,8 +15,12 @@ import { asyncTranscription, resolveColabCli, resolveAccountConfigPath, executeC
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const COLAB_MODELS = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'recipes.json'), 'utf8'));
 
+function recipeAccelerator(model) {
+  return model?.requiredTier === 'T4' ? 'T4' : 'CPU';
+}
+
 function recipeBadge(model) {
-  return model?.computeTier === 'T4' ? 'T4' : 'CPU';
+  return recipeAccelerator(model);
 }
 
 function recipeOfflineGuide(model, reason) {
@@ -29,33 +34,59 @@ function recipeOfflineGuide(model, reason) {
 }
 
 function decorateRecipe(model, extra = {}) {
+  const { computeTier: _legacyTier, ...rest } = model || {};
+  const requiredTier = recipeAccelerator(model);
   return {
-    ...model,
+    ...rest,
+    requiredTier,
     badge: recipeBadge(model),
     canTestWhenOffline: true,
     ...extra,
   };
 }
 
-function accountMetrics(info = {}) {
+function metricValue(info, key) {
+  const item = Array.isArray(info?.metrics) ? info.metrics.find(row => row?.key === key) : null;
+  return item ? item.value : undefined;
+}
+
+function eligibleGpuList(info) {
+  if (Array.isArray(info?.eligibleGpus)) return info.eligibleGpus;
+  const value = metricValue(info, 'eligibleGpus');
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text ? text.split(/\s*\/\s*/).filter(Boolean) : [];
+}
+
+function accountMetrics(balance) {
   const metrics = [];
-  if (Number.isFinite(info.computeUnits)) {
-    metrics.push({ key: 'computeUnits', label: '计算单元', value: info.computeUnits, unit: 'CU' });
+  if (Number.isFinite(balance?.currentBalance)) {
+    metrics.push({ key: 'computeUnits', label: '计算单元', value: balance.currentBalance, unit: 'CU' });
   }
-  if (Number.isFinite(info.unitsPerHour)) {
-    metrics.push({ key: 'unitsPerHour', label: '消耗速率', value: info.unitsPerHour, unit: 'CU/h' });
+  if (Number.isFinite(balance?.consumptionRateHourly)) {
+    metrics.push({ key: 'unitsPerHour', label: '消耗速率', value: balance.consumptionRateHourly, unit: 'CU/h' });
   }
-  if (Number.isSafeInteger(info.runtimeCount) && info.runtimeCount >= 0) {
-    metrics.push({ key: 'runtimeCount', label: '已分配运行时', value: info.runtimeCount });
+  if (Number.isSafeInteger(balance?.assignmentsCount) && balance.assignmentsCount >= 0) {
+    metrics.push({ key: 'runtimeCount', label: '在线实例', value: balance.assignmentsCount, unit: '台' });
+  }
+  if (Array.isArray(balance?.eligibleGpus)) {
+    metrics.push({ key: 'eligibleGpus', label: '可用算力', value: balance.eligibleGpus.join(' / ') });
   }
   return metrics;
+}
+
+function accountNote(metrics) {
+  if (!metrics.length) return '尚未读取到可核实的计算单元与运行时信息';
+  return metrics.map(item => item.label + ' ' + item.value + (item.unit ? ' ' + item.unit : '')).join('，');
 }
 
 // 纯预检，绝不在浏览模型、报价或刷新账号时申请机器。
 export function planCompute(modelId, state = {}) {
   const model = COLAB_MODELS.find((m) => m.id === modelId);
   if (!model) return { action: 'unsupported' };
-  const { computeTier: accelerator, timeoutSeconds } = model;
+  const accelerator = recipeAccelerator(model);
+  const { timeoutSeconds } = model;
   const plan = { accelerator, timeoutSeconds };
   const fallback = { action: 'wait_capacity' };
   if (!state.accountId) return { ...plan, action: 'select_account' };
@@ -84,7 +115,7 @@ function offlineResponse(modelId) {
     status: 501,
     body: {
       code: 'CLI_RUNTIME_UNBOUND',
-      error: model.title + ' 需要 ' + model.computeTier + ' 运行时，尚未绑定 CLI，未申请机器。',
+      error: model.title + ' 需要 ' + recipeAccelerator(model) + ' 运行时，尚未绑定 CLI，未申请机器。',
     },
   };
 }
@@ -104,9 +135,10 @@ function currentSubscription() {
 
 // 显式清单（包括空数组）优先。缺少清单时只用已知套餐做预检，不代表有库存。
 function recipeForAccount(model, info) {
-  const gpu = model.computeTier;
+  const gpu = recipeAccelerator(model);
   if (gpu === 'CPU') return { ...model };
-  const { eligibleGpus, tier } = info || {};
+  const eligibleGpus = eligibleGpuList(info);
+  const { tier } = info || {};
   let reason;
   if (Array.isArray(eligibleGpus)) {
     if (!eligibleGpus.includes(gpu)) reason = '当前账号的 GPU 清单不包含 ' + gpu;
@@ -138,7 +170,7 @@ export default ({ webProvider }) => {
   const base = sessionProvider(webProvider, {
     id: 'colab',
     webUrl: 'https://colab.research.google.com/',
-    googleIdentity: true,
+    pageIdentity: currentGoogleIdentity,
     async readAccountInfo(ctx, { profileId }) {
       const [tier, balance] = await Promise.all([
         Promise.resolve()
@@ -153,14 +185,8 @@ export default ({ webProvider }) => {
           return null;
         }),
       ]);
-      const info = {
-        tier,
-        computeUnits: balance?.currentBalance,
-        unitsPerHour: balance?.consumptionRateHourly,
-        runtimeCount: balance?.assignmentsCount,
-        eligibleGpus: balance?.eligibleGpus,
-      };
-      return { ...info, metrics: accountMetrics(info) };
+      const metrics = accountMetrics(balance);
+      return { tier, metrics, note: accountNote(metrics) };
     },
     async discoverModels(_ctx, account) {
       return COLAB_MODELS.map(model => decorateRecipe(recipeForAccount(model, account.accountInfo)));
@@ -239,9 +265,7 @@ export default ({ webProvider }) => {
       if (op !== 'accounts' || !Array.isArray(rows)) return rows;
       return rows.map(row => {
         if (!row?.accountInfo) return row;
-        const metrics = Array.isArray(row.accountInfo.metrics) && row.accountInfo.metrics.length
-          ? row.accountInfo.metrics
-          : accountMetrics(row.accountInfo);
+        const metrics = Array.isArray(row.accountInfo.metrics) ? row.accountInfo.metrics : [];
         return { ...row, accountInfo: { ...row.accountInfo, metrics } };
       });
     },
